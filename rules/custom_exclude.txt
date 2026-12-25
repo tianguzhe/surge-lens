@@ -1,0 +1,5 @@
+# 个人自定义排除域名（无论上游规则集是否包含，每次构建都会强制剔除，防止误直连）
+# 内置已自动剔除：Apple/GitHub/Microsoft/Cloudflare/Steam/JetBrains/Figma 等灰区、强海外站点、以及多区域云根域。
+# 排除子域名时，盖住它的上级后缀也会整体移除（规则集无法表达例外），构建时会提示；其余子域名可写进 custom_direct.txt。
+# 如遇特定域名希望继续走代理，在此逐行添加即可：
+# example-keep-proxy.com

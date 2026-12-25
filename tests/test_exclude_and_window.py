@@ -2,7 +2,38 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from surgelens.ruleset_builder import compile_tier_rules, render_build_summary_markdown
 from surgelens.storage import FinalHitRow, SurgeLensDB
+
+
+def _compile(**kw):
+    values = dict(
+        tier="t", upstream_suffixes=set(), upstream_exacts=set(), custom_direct_suffixes=set(),
+        custom_direct_exacts=set(), custom_exclude_suffixes=set(), custom_exclude_exacts=set(),
+    )
+    return compile_tier_rules(**(values | kw))
+
+
+class ExcludeSubdomainTests(unittest.TestCase):
+    def test_excluded_subdomain_drops_covering_parent_but_keeps_listed_siblings(self) -> None:
+        for kind in ("custom_exclude_suffixes", "custom_exclude_exacts"):
+            with self.subTest(kind):
+                res = _compile(
+                    upstream_suffixes={"foo.com", "img.foo.com", "bar.com"}, **{kind: {"keep.foo.com"}}
+                )
+                self.assertEqual(res.suffixes, ["bar.com", "img.foo.com"])
+                self.assertEqual(res.dropped_parents, ["foo.com"])
+                summary = render_build_summary_markdown([res], custom_direct_count=0, custom_exclude_count=1)
+                self.assertIn("`foo.com`", summary)
+
+    def test_exclude_also_wins_over_custom_direct_parent(self) -> None:
+        res = _compile(custom_direct_suffixes={"foo.com"}, custom_exclude_suffixes={"keep.foo.com"})
+        self.assertEqual(res.suffixes, [])
+        self.assertEqual(res.custom_direct_added, 0)
+
+    def test_unrelated_exclude_drops_nothing(self) -> None:
+        res = _compile(upstream_suffixes={"foo.com"}, custom_exclude_suffixes={"keep.notfoo.com"})
+        self.assertEqual((res.suffixes, res.dropped_parents), (["foo.com"], []))
 
 
 class MonthlyWindowTests(unittest.TestCase):

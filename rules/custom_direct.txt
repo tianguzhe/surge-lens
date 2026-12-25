@@ -1,0 +1,8 @@
+# 个人自定义中国大陆直连域名（优先级最高，修改推送后 GitHub Actions 会自动重建合并规则集）
+# 支持格式：
+#   moonvy.com                  -> 域名后缀匹配（DOMAIN-SUFFIX / .moonvy.com）
+#   DOMAIN-SUFFIX,example.com   -> 域名后缀匹配
+#   DOMAIN,exact.example.com    -> 仅精确主机名匹配
+#   full:exact.example.com      -> 仅精确主机名匹配
+
+moonvy.com

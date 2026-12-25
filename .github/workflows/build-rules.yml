@@ -1,0 +1,57 @@
+name: Build Unified CN Surge Rulesets
+
+on:
+  schedule:
+    # Run daily at 04:00 CST (20:00 UTC)
+    - cron: "0 20 * * *"
+  push:
+    branches: ["main"]
+    paths:
+      - "rules/sources.json"
+      - "rules/custom_direct.txt"
+      - "rules/custom_exclude.txt"
+      - "src/surgelens/ruleset_builder.py"
+      - "src/surgelens/cn_detector/rules_data.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-rules-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Set up Python & sync project
+        run: uv sync --frozen
+
+      - name: Run unit tests
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: Fetch, deduplicate, de-pollute & build Surge rulesets
+        run: uv run surgelens build-rules
+
+      - name: Commit updated rulesets if changed
+        run: |
+          if git diff --quiet -- rules/CN_Direct_*.list rules/BUILD_SUMMARY.md && \
+             [ -z "$(git ls-files --others --exclude-standard -- rules/CN_Direct_*.list rules/BUILD_SUMMARY.md)" ]; then
+            echo "No rule changes detected; skipping commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rules/CN_Direct_*.list rules/BUILD_SUMMARY.md
+          git commit -m "chore(rules): update deduplicated CN Surge rulesets [skip ci]"
+          git push

@@ -40,6 +40,7 @@ from surgelens.cn_detector.prober import (
 )
 from surgelens.cn_detector.rules_data import GREY_ZONE_SUFFIXES, HARD_OVERSEAS_SUFFIXES
 from surgelens.pipeline import format_ns, generate_report, run_snapshot, run_watch
+from surgelens.ruleset_builder import build_all_rulesets
 from surgelens.storage import DEFAULT_DB_PATH, SurgeLensDB
 from surgelens.surge_cli import SurgeClient
 
@@ -322,6 +323,31 @@ def _cmd_update_db(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_build_rules(args: argparse.Namespace) -> int:
+    results = build_all_rulesets(
+        sources_path=args.sources,
+        custom_direct_path=args.custom_direct,
+        custom_exclude_path=args.custom_exclude,
+        out_dir=args.out_dir,
+        min_lean_entries=args.min_lean,
+        min_full_entries=args.min_full,
+    )
+    for res in results:
+        print(
+            f"[build-rules:{res.tier}] final={res.final_total} "
+            f"(suffix={res.final_suffix_count}, exact={res.final_exact_count}, "
+            f"pruned={res.pruned_redundant}, stripped={res.stripped_pollution}, "
+            f"custom_added={res.custom_direct_added})"
+        )
+        if res.dropped_parents:
+            print(
+                f"[WARN] build-rules:{res.tier}: dropped parent suffix(es) covering custom_exclude entries: "
+                f"{', '.join(res.dropped_parents)}",
+                file=sys.stderr,
+            )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="surgelens",
@@ -403,6 +429,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cls.add_argument("--probe-cache", default="data/probe_cache.db")
     _add_surge_remote_args(p_cls)
     p_cls.set_defaults(func=_cmd_classify)
+
+    # 7. build-rules (merge upstream lists + custom overrides -> Surge DOMAIN-SET / RULE-SET)
+    p_build = sub.add_parser(
+        "build-rules",
+        help="Build deduplicated, de-polluted Surge DOMAIN-SET & RULE-SET files",
+    )
+    p_build.add_argument("--sources", default="rules/sources.json", help="Upstream sources JSON config")
+    p_build.add_argument("--custom-direct", default="rules/custom_direct.txt", help="Personal direct allowlist")
+    p_build.add_argument("--custom-exclude", default="rules/custom_exclude.txt", help="Personal exclude list")
+    p_build.add_argument("--out-dir", default="rules", help="Output directory for built rulesets")
+    p_build.add_argument("--min-lean", type=int, default=500, help="Safety floor for lean ruleset")
+    p_build.add_argument("--min-full", type=int, default=5000, help="Safety floor for full ruleset")
+    p_build.set_defaults(func=_cmd_build_rules)
 
     return parser
 

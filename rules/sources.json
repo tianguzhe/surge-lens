@@ -1,0 +1,30 @@
+{
+  "lean": [
+    {
+      "name": "sukkaw-domestic",
+      "url": "https://ruleset.skk.moe/List/non_ip/domestic.conf"
+    },
+    {
+      "name": "connershua-direct",
+      "url": "https://raw.githubusercontent.com/ConnersHua/RuleGo/master/Surge/Ruleset/Direct.list"
+    },
+    {
+      "name": "connershua-direct-plus",
+      "url": "https://raw.githubusercontent.com/ConnersHua/RuleGo/master/Surge/Ruleset/Direct+.list"
+    },
+    {
+      "name": "connershua-wechat",
+      "url": "https://raw.githubusercontent.com/ConnersHua/RuleGo/master/Surge/Ruleset/Extra/WeChat.list"
+    }
+  ],
+  "full_extra": [
+    {
+      "name": "dnsmasq-china-list",
+      "url": "https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf"
+    },
+    {
+      "name": "blackmatrix7-chinamax",
+      "url": "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Surge/ChinaMax/ChinaMax_Domain.list"
+    }
+  ]
+}
