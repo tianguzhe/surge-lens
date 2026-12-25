@@ -14,10 +14,6 @@
       "name": "connershua-direct-plus",
       "min_entries": 10,
       "url": "https://raw.githubusercontent.com/ConnersHua/RuleGo/master/Surge/Ruleset/Direct+.list"
-    },
-    {
-      "name": "connershua-wechat",
-      "url": "https://raw.githubusercontent.com/ConnersHua/RuleGo/master/Surge/Ruleset/Extra/WeChat.list"
     }
   ],
   "full_extra": [

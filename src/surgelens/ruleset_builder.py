@@ -9,11 +9,13 @@ Surge `DOMAIN-SET` (O(1) fastest) and `RULE-SET` files.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 from surgelens.cn_detector.domain_db import is_domain_set, parse_domain_rule_line
 from surgelens.cn_detector.domain_utils import (
@@ -123,15 +125,24 @@ def load_rule_entries_from_file(path: str | Path | None) -> tuple[set[str], set[
         return load_rule_entries_from_lines(f, domain_set=is_domain_set(file_path))
 
 
+def _should_retry_fetch(error: URLError | TimeoutError) -> bool:
+    if isinstance(error, HTTPError):
+        return error.code == 429 or 500 <= error.code < 600
+    # urllib wraps connection timeouts, but reading the response can time out directly.
+    return isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError)
+
+
 def fetch_url_text(
     url: str,
     *,
     timeout_seconds: float = 30.0,
-    retries: int = 3,
+    retries: int = 5,
 ) -> str:
-    """Fetch remote rule list text with exponential backoff retry."""
-    last_err: Exception | None = None
-    for attempt in range(retries):
+    """Fetch a list with bounded backoff. The initial attempt counts toward retries."""
+    if retries < 1:
+        raise ValueError("retries must be at least 1")
+    attempt = 1
+    while True:
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "SurgeLens-RuleBuilder/0.1 (+https://github.com)"},
@@ -139,11 +150,13 @@ def fetch_url_text(
         try:
             with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
                 return resp.read().decode("utf-8", errors="ignore")
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            if attempt < retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-    raise last_err if last_err is not None else RuntimeError(f"Failed to fetch {url}")
+        except (URLError, TimeoutError) as exc:
+            if attempt >= retries or not _should_retry_fetch(exc):
+                raise
+            if isinstance(exc, HTTPError):
+                exc.close()
+            time.sleep(2**attempt)
+            attempt += 1
 
 
 def _is_blocked_by_set(domain: str, exclude_suffixes: set[str] | frozenset[str], exclude_exacts: set[str]) -> bool:
@@ -302,12 +315,14 @@ def render_build_summary_markdown(
         "| 版本 | 上游原始去重 | 剔除灰区、海外、多区云及公共后缀 | 剪枝冗余子域 | 最终规则数 | 推荐 Surge 引用方式 |",
         "| :--- | ---: | ---: | ---: | ---: | :--- |",
     ]
+    # Actions sets GITHUB_REPOSITORY, so a fork's summary links to the fork's own lists.
+    repo = os.environ.get("GITHUB_REPOSITORY", "tianguzhe/surge-lens")
     for res in results:
         tier_cap = res.tier.capitalize()
         lines.append(
             f"| **{res.tier}** | {res.raw_total:,} | {res.stripped_pollution:,} "
             f"| {res.pruned_redundant:,} | **{res.final_total:,}** "
-            f"| `DOMAIN-SET,https://raw.githubusercontent.com/<USER>/<REPO>/main/rules/CN_Direct_{tier_cap}_DomainSet.list,DIRECT` |"
+            f"| `DOMAIN-SET,https://raw.githubusercontent.com/{repo}/main/rules/CN_Direct_{tier_cap}_DomainSet.list,DIRECT` |"
         )
 
     rejected = sorted({line for res in results for line in res.rejected_custom})

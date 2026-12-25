@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from surgelens.ruleset_builder import (
     build_all_rulesets,
     compile_tier_rules,
+    fetch_url_text,
+    render_build_summary_markdown,
     render_surge_domain_set,
     render_surge_rule_set,
 )
@@ -129,6 +135,91 @@ class TestRulesetBuilder(unittest.TestCase):
                     min_full_entries=999,
                     fetcher=fake_fetcher,
                 )
+
+
+class TestFetchRetry(unittest.TestCase):
+    URL = "https://example.com/a.list"
+
+    def _unavailable(self) -> HTTPError:
+        return HTTPError(self.URL, 503, "Service Unavailable", None, None)
+
+    def test_recovers_from_repeated_503_with_exponential_backoff(self) -> None:
+        responses = [self._unavailable() for _ in range(4)] + [io.BytesIO(b"qq.com")]
+        with (
+            patch("surgelens.ruleset_builder.urllib.request.urlopen", side_effect=responses),
+            patch("surgelens.ruleset_builder.time.sleep") as sleep,
+        ):
+            self.assertEqual(fetch_url_text(self.URL), "qq.com")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4, 8, 16])
+
+    def test_gives_up_after_bounded_attempts(self) -> None:
+        with (
+            patch(
+                "surgelens.ruleset_builder.urllib.request.urlopen",
+                side_effect=[self._unavailable() for _ in range(5)],
+            ) as urlopen,
+            patch("surgelens.ruleset_builder.time.sleep") as sleep,
+            self.assertRaises(HTTPError),
+        ):
+            fetch_url_text(self.URL)
+        self.assertEqual(urlopen.call_count, 5)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4, 8, 16])
+
+    def test_only_transient_failures_are_retried(self) -> None:
+        errors = [
+            TimeoutError("read timed out"),
+            URLError(TimeoutError("connect timed out")),
+            *(HTTPError(self.URL, code, "transient", None, None) for code in (429, 500, 599)),
+        ]
+        for error in errors:
+            with (
+                self.subTest(error=error),
+                patch("urllib.request.urlopen", side_effect=[error, io.BytesIO(b"qq.com")]) as urlopen,
+                patch("surgelens.ruleset_builder.time.sleep") as sleep,
+            ):
+                self.assertEqual(fetch_url_text(self.URL), "qq.com")
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_permanent_failures_propagate_without_sleep(self) -> None:
+        errors = [
+            *(HTTPError(self.URL, code, "permanent", None, None) for code in (400, 403, 404, 600)),
+            URLError("unknown host"),
+            ValueError("invalid response"),
+        ]
+        for error in errors:
+            with (
+                self.subTest(error=error),
+                patch("urllib.request.urlopen", side_effect=error) as urlopen,
+                patch("surgelens.ruleset_builder.time.sleep") as sleep,
+            ):
+                with self.assertRaises(type(error)) as caught:
+                    fetch_url_text(self.URL)
+                self.assertIs(caught.exception, error)
+                urlopen.assert_called_once()
+                sleep.assert_not_called()
+
+
+class TestSummaryLinks(unittest.TestCase):
+    def _summary(self) -> str:
+        res = compile_tier_rules(
+            tier="lean",
+            upstream_suffixes={"qq.com"},
+            upstream_exacts=set(),
+            custom_direct_suffixes=set(),
+            custom_direct_exacts=set(),
+            custom_exclude_suffixes=set(),
+            custom_exclude_exacts=set(),
+        )
+        return render_build_summary_markdown([res], custom_direct_count=0, custom_exclude_count=0)
+
+    def test_subscription_link_uses_real_repository(self) -> None:
+        path = "/main/rules/CN_Direct_Lean_DomainSet.list"
+        with patch.dict(os.environ):
+            os.environ.pop("GITHUB_REPOSITORY", None)
+            self.assertIn("githubusercontent.com/tianguzhe/surge-lens" + path, self._summary())
+            os.environ["GITHUB_REPOSITORY"] = "someone/fork"
+            self.assertIn("githubusercontent.com/someone/fork" + path, self._summary())
 
 
 if __name__ == "__main__":
