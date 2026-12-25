@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Sequence
 
@@ -105,6 +106,10 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
         f"  rules: inventory={summary.rules_synced}, new_hits=+{summary.rule_usage_deltas}, "
         f"benchmark={format_ns(summary.benchmark_ns)}, anomalies={summary.anomalies_recorded}"
     )
+    if args.period == "last-month":
+        today = date.today()
+        first = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
+        print(f"  note: use `report --days {(today - first).days + 1}` or more to include last month")
     return 0
 
 
@@ -139,6 +144,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         top_probe=args.top_probe,
         prober=prober,
         include_html=bool(args.html),
+        device_key=args.device,
     )
 
     if args.out:
@@ -362,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--top-probe", type=int, default=30, help="Max uncached L4 probes per report")
     p_rep.add_argument("--probe-backend", choices=("hybrid", "surge-cli", "doh"), default="hybrid")
     p_rep.add_argument("--probe-cache", default="data/probe_cache.db", help="L4 SQLite probe cache path")
+    p_rep.add_argument("--device", default=None, help="Optional device_key filter for multi-device DB")
     _add_surge_remote_args(p_rep)
     p_rep.set_defaults(func=_cmd_report)
 

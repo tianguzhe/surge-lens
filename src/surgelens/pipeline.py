@@ -9,7 +9,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TextIO
 
@@ -117,6 +117,25 @@ def _pretty_process(raw_proc: str) -> str:
     return cleaned or "UNKNOWN"
 
 
+def _snapshot_source_tag(period: str, day: str) -> tuple[str, bool]:
+    """Return `(source_tag, replace_across_source)` for a snapshot period.
+
+    Monthly cumulative periods (`this-month`, `last-month`) share a canonical month-scoped
+    source tag and replace prior days' rows within that month so repeated runs across days
+    never double-count cumulative traffic.
+    """
+    if period == "this-month":
+        return f"snapshot:this-month:{day[:7]}", True
+    if period == "last-month":
+        try:
+            d = date.fromisoformat(day)
+            prev_last = d.replace(day=1) - timedelta(days=1)
+            return f"snapshot:last-month:{prev_last.strftime('%Y-%m')}", True
+        except ValueError:
+            return "snapshot:last-month", True
+    return f"snapshot:{period}", False
+
+
 def run_snapshot(
     client: SurgeClient,
     db: SurgeLensDB,
@@ -126,20 +145,23 @@ def run_snapshot(
     max_workers: int = 2,
     include_benchmark: bool = True,
     include_recent: bool = True,
+    snapshot_date: str | None = None,
 ) -> SnapshotSummary:
-    """Zero-daemon snapshot audit (100% offline, zero DNS queries, idempotent per day+period)."""
+    """Zero-daemon snapshot audit (100% offline, zero DNS queries, atomic & idempotent)."""
     started_at = datetime.now().isoformat(timespec="seconds")
-    day = today_str()
-    source_tag = f"snapshot:{period}"
+    day = snapshot_date or today_str()
+    source_tag, replace_across_source = _snapshot_source_tag(period, day)
 
     status = client.get_status()
+    device_key = status.device_key
     rules = client.dump_rules()
-    rules_synced = db.sync_profile_rules(status.profile or "default", rules)
+    rules_synced = db.sync_profile_rules(status.profile or "default", rules, device_key=device_key)
     rule_map = {canonical_rule_key(r): r for r in rules if canonical_rule_key(r)}
 
     usage = client.dump_rule_usage()
     deltas = db.record_rule_usage_sample(
         usage,
+        device_key=device_key,
         engine_start_time=status.start_time,
         engine_uptime=status.uptime,
         profile_rules=rule_map,
@@ -192,7 +214,7 @@ def run_snapshot(
         raise last_err if last_err is not None else RuntimeError("rule_match failed")
 
     final_hosts: dict[str, str] = {}
-    rule_match_errors = 0
+    failed_hosts: set[str] = set()
     if selected_hosts:
         workers = max(1, min(max_workers, len(selected_hosts)))
         if workers == 1:
@@ -202,23 +224,26 @@ def run_snapshot(
                     if is_final:
                         final_hosts[host] = rule_text
                 except Exception:  # noqa: BLE001
-                    rule_match_errors += 1
+                    failed_hosts.add(host)
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 future_map = {pool.submit(_match_with_retry, host): host for host in selected_hosts}
                 for fut in as_completed(future_map):
+                    host = future_map[fut]
                     try:
-                        host, is_final, rule_text = fut.result()
+                        _h, is_final, rule_text = fut.result()
                         if is_final:
                             final_hosts[host] = rule_text
                     except Exception:  # noqa: BLE001
-                        rule_match_errors += 1
+                        failed_hosts.add(host)
 
-    # Build idempotent FinalHitRow entries for today + source_tag
+    rule_match_errors = len(failed_hosts)
+    all_checks_failed = bool(selected_hosts) and rule_match_errors == len(selected_hosts)
+
+    # Build idempotent FinalHitRow entries for this device + period
     now_iso = datetime.now().isoformat(timespec="seconds")
     final_rows: list[FinalHitRow] = []
     for host, rule_text in final_hosts.items():
-        # Merge rows across interfaces for the same (host, policy)
         by_policy: dict[str, list[int]] = {}
         for rec in grouped_by_host[host]:
             pol = rec.policy or "UNKNOWN"
@@ -227,7 +252,6 @@ def run_snapshot(
             agg[1] += rec.up_bytes
             agg[2] += rec.down_bytes
 
-        # Identify dominant process(es) from offline host-process breakdown
         proc_weights = host_proc_breakdown.get(host) or {}
         cleaned_procs: dict[str, int] = {}
         for raw_p, weight in proc_weights.items():
@@ -253,10 +277,10 @@ def run_snapshot(
                         down_bytes=down,
                         first_seen=now_iso,
                         last_seen=now_iso,
+                        device_key=device_key,
                     )
                 )
             else:
-                # Distribute request/byte totals proportionally across top 5 processes for this host
                 top_procs = sorted(cleaned_procs.items(), key=lambda kv: kv[1], reverse=True)[:5]
                 top_sum = sum(w for _, w in top_procs)
                 rem_reqs, rem_up, rem_down = reqs, up, down
@@ -290,31 +314,47 @@ def run_snapshot(
                             down_bytes=p_down,
                             first_seen=now_iso,
                             last_seen=now_iso,
+                            device_key=device_key,
                         )
                     )
 
-    db.clear_snapshot_hits_for_day(day, source_tag)
-    rows_written = db.upsert_final_hits(final_rows, mode="replace")
+    # Guard: NEVER clear existing snapshot data when all rule_match calls failed!
+    # On partial failures, preserve existing rows for the hosts that failed to check.
+    if all_checks_failed:
+        rows_written = 0
+    else:
+        rows_written = db.replace_snapshot_hits(
+            final_rows,
+            day=day,
+            source=source_tag,
+            device_key=device_key,
+            preserve_hosts=failed_hosts,
+            replace_across_source=replace_across_source,
+        )
 
     # Optional: capture recent unexpected failures (excluding REJECT) for Anomaly table
     anomalies_recorded = 0
     if include_recent:
         try:
             recent = client.dump_recent_requests()
-            anomalies_recorded = _ingest_recent_anomalies(db, recent, day=day)
+            anomalies_recorded = _ingest_recent_anomalies(db, recent, day=day, device_key=device_key)
         except Exception:  # noqa: BLE001
             anomalies_recorded = 0
 
     finished_at = datetime.now().isoformat(timespec="seconds")
+    notes = f"checked={len(selected_hosts)},final={len(final_hosts)},errors={rule_match_errors}"
+    if all_checks_failed:
+        notes += ",preserved_prior_snapshot=1"
     run_id = db.record_run(
         mode="snapshot",
         profile_name=status.profile,
         device_name=status.device_name,
+        device_key=device_key,
         engine_start_time=status.start_time,
         engine_uptime=status.uptime,
         benchmark_ns=benchmark_ns,
         period=period,
-        notes=f"checked={len(selected_hosts)},final={len(final_hosts)}",
+        notes=notes,
         started_at=started_at,
         finished_at=finished_at,
     )
@@ -336,7 +376,13 @@ def run_snapshot(
     )
 
 
-def _ingest_recent_anomalies(db: SurgeLensDB, events: list[RequestEvent], *, day: str) -> int:
+def _ingest_recent_anomalies(
+    db: SurgeLensDB,
+    events: list[RequestEvent],
+    *,
+    day: str,
+    device_key: str = "local",
+) -> int:
     agg: dict[tuple[str, str, str], AnomalyRow] = {}
     now_iso = datetime.now().isoformat(timespec="seconds")
     for ev in events:
@@ -361,6 +407,7 @@ def _ingest_recent_anomalies(db: SurgeLensDB, events: list[RequestEvent], *, day
                 request_count=1,
                 last_remark=ev.remark,
                 last_seen=now_iso,
+                device_key=device_key,
             )
         else:
             row.fail_count += 1
@@ -390,10 +437,43 @@ def run_watch(
     anomaly_buf: dict[tuple[str, str, str, str], AnomalyRow] = {}
     seen_req_ids: OrderedDict[int, tuple[int, int, bool]] = OrderedDict()
     buf_lock = threading.Lock()
+    device_key_holder: list[str] = ["local"]
 
     def _log(msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         print(f"[{ts}] [watch] {msg}", file=out, flush=True)
+
+    def _requeue_final(rows: list[FinalHitRow]) -> None:
+        with buf_lock:
+            for r in rows:
+                key = (r.date, r.hostname, r.policy, r.process)
+                existing = final_buf.get(key)
+                if existing is None:
+                    final_buf[key] = r
+                else:
+                    existing.request_count += r.request_count
+                    existing.up_bytes += r.up_bytes
+                    existing.down_bytes += r.down_bytes
+                    existing.fail_count += r.fail_count
+                    if r.first_seen and (not existing.first_seen or r.first_seen < existing.first_seen):
+                        existing.first_seen = r.first_seen
+                    if r.last_seen and r.last_seen > existing.last_seen:
+                        existing.last_seen = r.last_seen
+
+    def _requeue_anomalies(rows: list[AnomalyRow]) -> None:
+        with buf_lock:
+            for r in rows:
+                akey = (r.date, r.hostname, r.process, r.policy)
+                existing = anomaly_buf.get(akey)
+                if existing is None:
+                    anomaly_buf[akey] = r
+                else:
+                    existing.fail_count += r.fail_count
+                    existing.request_count += r.request_count
+                    if r.last_remark and not existing.last_remark:
+                        existing.last_remark = r.last_remark
+                    if r.last_seen and r.last_seen > existing.last_seen:
+                        existing.last_seen = r.last_seen
 
     def _flush_buffers() -> None:
         with buf_lock:
@@ -401,23 +481,36 @@ def run_watch(
             anomaly_rows = list(anomaly_buf.values())
             final_buf.clear()
             anomaly_buf.clear()
+        flushed_any = False
         if final_rows:
-            db.upsert_final_hits(final_rows, mode="increment")
+            try:
+                db.upsert_final_hits(final_rows, mode="increment")
+                flushed_any = True
+            except Exception as exc:  # noqa: BLE001
+                _requeue_final(final_rows)
+                _log(f"FINAL flush failed (re-queued {len(final_rows)} row(s)): {exc}")
         if anomaly_rows:
-            db.upsert_anomalies(anomaly_rows, mode="increment")
-        if final_rows or anomaly_rows:
+            try:
+                db.upsert_anomalies(anomaly_rows, mode="increment")
+                flushed_any = True
+            except Exception as exc:  # noqa: BLE001
+                _requeue_anomalies(anomaly_rows)
+                _log(f"Anomaly flush failed (re-queued {len(anomaly_rows)} row(s)): {exc}")
+        if flushed_any:
             summary.flushes_completed += 1
             _log(f"Flushed {len(final_rows)} FINAL row(s), {len(anomaly_rows)} anomaly row(s)")
 
     def _sample_rule_usage() -> None:
         try:
             status = client.get_status()
+            device_key_holder[0] = status.device_key
             rules = client.dump_rules()
-            db.sync_profile_rules(status.profile or "default", rules)
+            db.sync_profile_rules(status.profile or "default", rules, device_key=status.device_key)
             rule_map = {canonical_rule_key(r): r for r in rules if canonical_rule_key(r)}
             usage = client.dump_rule_usage()
             deltas = db.record_rule_usage_sample(
                 usage,
+                device_key=status.device_key,
                 engine_start_time=status.start_time,
                 engine_uptime=status.uptime,
                 profile_rules=rule_map,
@@ -486,6 +579,7 @@ def run_watch(
                         fail_count=1 if new_fail else 0,
                         first_seen=now_iso,
                         last_seen=now_iso,
+                        device_key=device_key_holder[0],
                     )
                 else:
                     if is_new_req:
@@ -510,6 +604,7 @@ def run_watch(
                         request_count=1,
                         last_remark=ev.remark,
                         last_seen=now_iso,
+                        device_key=device_key_holder[0],
                     )
                 else:
                     arow.fail_count += 1
@@ -537,22 +632,37 @@ def run_watch(
         prev_sigint = signal.signal(signal.SIGINT, _signal_handler)
         prev_sigterm = signal.signal(signal.SIGTERM, _signal_handler)
 
+    def _drain_stderr(stream: TextIO) -> None:
+        """Continuously drain watch subprocess stderr so the OS pipe buffer never deadlocks."""
+        logged = 0
+        try:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if line and logged < 50:
+                    _log(f"surge-cli stderr: {line}")
+                    logged += 1
+        except Exception:  # noqa: BLE001
+            pass
+
     def _scheduler_loop() -> None:
         last_flush = time.monotonic()
         last_usage = time.monotonic()
         start_ts = time.monotonic()
         while not stop_event.wait(timeout=0.5):
-            now_mono = time.monotonic()
-            if max_seconds is not None and (now_mono - start_ts) >= max_seconds:
-                stop_event.set()
-                _terminate_active_proc()
-                break
-            if now_mono - last_flush >= max(1.0, flush_interval):
-                _flush_buffers()
-                last_flush = now_mono
-            if now_mono - last_usage >= max(10.0, usage_interval):
-                _sample_rule_usage()
-                last_usage = now_mono
+            try:
+                now_mono = time.monotonic()
+                if max_seconds is not None and (now_mono - start_ts) >= max_seconds:
+                    stop_event.set()
+                    _terminate_active_proc()
+                    break
+                if now_mono - last_flush >= max(1.0, flush_interval):
+                    _flush_buffers()
+                    last_flush = now_mono
+                if now_mono - last_usage >= max(10.0, usage_interval):
+                    _sample_rule_usage()
+                    last_usage = now_mono
+            except Exception as exc:  # noqa: BLE001
+                _log(f"Scheduler warning (continuing): {exc}")
 
     started_at = datetime.now().isoformat(timespec="seconds")
     _sample_rule_usage()
@@ -566,6 +676,12 @@ def run_watch(
             proc = client.open_watch_request_process()
             with active_proc_lock:
                 active_proc[:] = [proc]
+            stderr_thread: threading.Thread | None = None
+            if getattr(proc, "stderr", None) is not None:
+                stderr_thread = threading.Thread(
+                    target=_drain_stderr, args=(proc.stderr,), daemon=True
+                )
+                stderr_thread.start()
             _log("Connected to `surge-cli --raw watch request`")
             stream_start = time.monotonic()
             try:
@@ -585,6 +701,8 @@ def run_watch(
                         proc.kill()
                     except Exception:  # noqa: BLE001
                         pass
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=1.0)
                 with active_proc_lock:
                     active_proc.clear()
 
@@ -612,6 +730,7 @@ def run_watch(
             mode="watch",
             profile_name=status.profile if status else "",
             device_name=status.device_name if status else "",
+            device_key=status.device_key if status else device_key_holder[0],
             engine_start_time=status.start_time if status else 0.0,
             engine_uptime=status.uptime if status else 0.0,
             notes=f"events={summary.events_processed},final={summary.final_events_matched},flushes={summary.flushes_completed}",
@@ -638,6 +757,7 @@ def generate_report(
     prober: Prober | None = None,
     include_html: bool = False,
     end_date: str | None = None,
+    device_key: str | None = None,
 ) -> AuditReport:
     """Generate full SurgeLens routing & performance audit report (Markdown + optional HTML)."""
     cn_db = DomainDatabase(source_label="cn_domains")
@@ -646,7 +766,9 @@ def generate_report(
         cn_db.load_file(cn_path)
 
     decisions = db.list_decisions()
-    observations = db.query_final_observations(days=days, end_date=end_date)
+    observations = db.query_final_observations(
+        days=days, end_date=end_date, device_key=device_key
+    )
 
     config = ClassifierConfig(
         enable_probe=probe_cn,
@@ -671,9 +793,13 @@ def generate_report(
         min_hits=min_hits,
     )
 
-    top_rules, zombie_rules = db.query_rule_usage(days=days, end_date=end_date)
-    benchmarks = db.get_benchmark_history(limit=10)
-    anomalies = db.query_top_anomalies(days=days, limit=10, end_date=end_date)
+    top_rules, zombie_rules = db.query_rule_usage(
+        days=days, end_date=end_date, device_key=device_key
+    )
+    benchmarks = db.get_benchmark_history(limit=10, device_key=device_key)
+    anomalies = db.query_top_anomalies(
+        days=days, limit=10, end_date=end_date, device_key=device_key
+    )
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     report = AuditReport(

@@ -22,9 +22,15 @@ class SurgeStatus:
     profile_path: str = ""
     version: str = ""
     device_name: str = ""
+    device_id: str = ""
     mode: str = ""
     start_time: float = 0.0
     uptime: float = 0.0
+
+    @property
+    def device_key(self) -> str:
+        """Stable per-device identifier for multi-device SQLite isolation."""
+        return self.device_id or self.device_name or "local"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +174,7 @@ class SurgeClient:
             profile_path=str(data.get("profile-path") or ""),
             version=str(data.get("version") or ""),
             device_name=str(data.get("device-name") or ""),
+            device_id=str(data.get("device-identifier") or ""),
             mode=str(data.get("mode") or ""),
             start_time=float(data.get("start-time") or 0.0),
             uptime=float(data.get("uptime") or 0.0),

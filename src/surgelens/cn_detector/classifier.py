@@ -502,7 +502,8 @@ class CNClassifier:
             classification = Classification.LIKELY_CN
             confidence = min(0.90, 0.50 + 0.40 * min(clamped_score, 1.0))
             matched_layer = "L2"
-            preferred = cn_cdn_match or root_domain
+            # Never widen a process-only subdomain hit to its unverified root domain
+            preferred = cn_cdn_match or (root_domain if norm.tld in CN_CCTLDS else hostname)
             rule_kind, rule_target = self._safe_rule_suggestion(hostname, root_domain, preferred)
         elif clamped_score <= self.config.overseas_threshold:
             classification = Classification.OVERSEAS
@@ -927,8 +928,9 @@ class CNClassifier:
             )
 
         if cn_records and not non_cn_records:
+            # L4 only probed `base.hostname`; keep rule scoped to probed host rather than unprobed root
             rule_kind, rule_target = self._safe_rule_suggestion(
-                base.hostname, base.root_domain, base.root_domain
+                base.hostname, base.root_domain, base.hostname
             )
             if cn_asn_records or cn_cdn_cname is not None:
                 asn_desc = (
@@ -1034,7 +1036,7 @@ class CNClassifier:
         # No valid GeoIP records available: fall back to CNAME if it was a Mainland CDN
         if cn_cdn_cname is not None:
             rule_kind, rule_target = self._safe_rule_suggestion(
-                base.hostname, base.root_domain, base.root_domain
+                base.hostname, base.root_domain, base.hostname
             )
             return ClassificationResult(
                 raw_host=base.raw_host,

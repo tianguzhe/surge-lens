@@ -40,7 +40,7 @@ class Prober(Protocol):
 
 
 class ProbeCache:
-    """SQLite-backed TTL cache for L4 probe results so repeated audits don't re-query DNS."""
+    """SQLite-backed TTL cache for L4 probe results, isolated per probe backend."""
 
     def __init__(self, db_path: str | Path, *, ttl_seconds: int = 7 * 86400) -> None:
         self.db_path = Path(db_path)
@@ -55,31 +55,72 @@ class ProbeCache:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS probe_cache (
-                    hostname TEXT PRIMARY KEY,
-                    backend TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    probed_at REAL NOT NULL
+            info = conn.execute("PRAGMA table_info(probe_cache)").fetchall()
+            if not info:
+                conn.execute(
+                    """
+                    CREATE TABLE probe_cache (
+                        hostname TEXT NOT NULL,
+                        backend TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        probed_at REAL NOT NULL,
+                        PRIMARY KEY (hostname, backend)
+                    )
+                    """
                 )
-                """
-            )
+                return
 
-    def get(self, hostname: str, *, now: float | None = None) -> ProbeResult | None:
+            # Migrate legacy v1 schema (PRIMARY KEY (hostname)) -> PRIMARY KEY (hostname, backend)
+            pk_cols = [str(row[1]) for row in info if int(row[5] or 0) > 0]
+            if pk_cols == ["hostname"]:
+                conn.executescript(
+                    """
+                    ALTER TABLE probe_cache RENAME TO probe_cache_v1;
+                    CREATE TABLE probe_cache (
+                        hostname TEXT NOT NULL,
+                        backend TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        probed_at REAL NOT NULL,
+                        PRIMARY KEY (hostname, backend)
+                    );
+                    INSERT OR REPLACE INTO probe_cache (hostname, backend, payload_json, probed_at)
+                    SELECT hostname, backend, payload_json, probed_at FROM probe_cache_v1;
+                    DROP TABLE probe_cache_v1;
+                    """
+                )
+
+    def get(
+        self,
+        hostname: str,
+        *,
+        backend: str | None = None,
+        require_geo: bool = False,
+        now: float | None = None,
+    ) -> ProbeResult | None:
         current = time.time() if now is None else now
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT backend, payload_json, probed_at FROM probe_cache WHERE hostname = ?",
-                (hostname,),
-            ).fetchone()
+            if backend is not None:
+                row = conn.execute(
+                    "SELECT backend, payload_json, probed_at FROM probe_cache WHERE hostname = ? AND backend = ?",
+                    (hostname, backend),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT backend, payload_json, probed_at FROM probe_cache
+                    WHERE hostname = ?
+                    ORDER BY probed_at DESC LIMIT 1
+                    """,
+                    (hostname,),
+                ).fetchone()
         if row is None:
             return None
-        backend, payload_json, probed_at = row
+        row_backend, payload_json, probed_at = row
         if current - float(probed_at) > self.ttl_seconds:
             return None
         try:
             data = json.loads(payload_json)
+            ips = tuple(str(ip) for ip in data.get("ips", []))
             geo_records = tuple(
                 IPGeoInfo(
                     ip=str(g.get("ip", "")),
@@ -89,11 +130,13 @@ class ProbeCache:
                 )
                 for g in data.get("geo_records", [])
             )
+            if require_geo and ips and not any(g.country_code for g in geo_records):
+                return None
             return ProbeResult(
                 hostname=hostname,
-                backend=str(backend),
+                backend=str(row_backend),
                 cnames=tuple(str(c) for c in data.get("cnames", [])),
-                ips=tuple(str(ip) for ip in data.get("ips", [])),
+                ips=ips,
                 geo_records=geo_records,
                 from_cache=True,
                 error=str(data.get("error", "")),
@@ -105,6 +148,13 @@ class ProbeCache:
     def put(self, result: ProbeResult) -> None:
         if result.error:
             # Never poison the cache with transient network/CLI errors
+            return
+        if (
+            result.backend in ("hybrid-doh+surge-geoip", "surge-cli")
+            and result.ips
+            and not any(g.country_code for g in result.geo_records)
+        ):
+            # Never poison geo-capable backend cache when local geoip lookup transiently failed
             return
         payload = {
             "cnames": list(result.cnames),
@@ -126,8 +176,7 @@ class ProbeCache:
                 """
                 INSERT INTO probe_cache (hostname, backend, payload_json, probed_at)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(hostname) DO UPDATE SET
-                    backend = excluded.backend,
+                ON CONFLICT(hostname, backend) DO UPDATE SET
                     payload_json = excluded.payload_json,
                     probed_at = excluded.probed_at
                 """,
@@ -300,7 +349,7 @@ class SurgeCliProber:
 
     def probe(self, hostname: str) -> ProbeResult:
         if self.cache is not None:
-            cached = self.cache.get(hostname)
+            cached = self.cache.get(hostname, backend="surge-cli", require_geo=True)
             if cached is not None:
                 return cached
 
@@ -415,7 +464,11 @@ class DohProber:
 
     def probe(self, hostname: str) -> ProbeResult:
         if self.cache is not None:
-            cached = self.cache.get(hostname)
+            cached = self.cache.get(
+                hostname,
+                backend="doh",
+                require_geo=self.geo_lookup_fn is not None,
+            )
             if cached is not None:
                 return cached
 
@@ -486,28 +539,45 @@ class HybridProber:
     ) -> None:
         self.surge_cli = surge_cli or SurgeCliProber(cache=None)
         self.cache = cache
+        # Internal DoH resolver intentionally has cache=None so it never reads or writes
+        # under the geo-less "doh" backend namespace; HybridProber owns its own cache slot.
         self.doh = DohProber(
             endpoints=doh_endpoints,
-            geo_lookup_fn=self.surge_cli.probe_ip,
+            geo_lookup_fn=lambda ip: self.surge_cli.probe_ip(ip),
             timeout_seconds=timeout_seconds,
             min_interval_seconds=min_interval_seconds,
-            cache=cache,
+            cache=None,
         )
 
     def probe_ip(self, ip: str) -> IPGeoInfo | None:
         return self.surge_cli.probe_ip(ip)
 
     def probe(self, hostname: str) -> ProbeResult:
+        if self.cache is not None:
+            cached = self.cache.get(
+                hostname,
+                backend="hybrid-doh+surge-geoip",
+                require_geo=True,
+            )
+            if cached is not None:
+                return cached
+
         res = self.doh.probe(hostname)
         if not res.error:
-            return ProbeResult(
+            hybrid_res = ProbeResult(
                 hostname=res.hostname,
                 backend="hybrid-doh+surge-geoip",
                 cnames=res.cnames,
                 ips=res.ips,
                 geo_records=res.geo_records,
-                from_cache=res.from_cache,
+                from_cache=False,
                 probed_at=res.probed_at,
             )
+            if self.cache is not None:
+                self.cache.put(hybrid_res)
+            return hybrid_res
         # Fallback to surge-cli dns lookup if DoH is unreachable
-        return self.surge_cli.probe(hostname)
+        fallback = self.surge_cli.probe(hostname)
+        if self.cache is not None and not fallback.error:
+            self.cache.put(fallback)
+        return fallback
