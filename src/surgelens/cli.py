@@ -107,10 +107,12 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
         f"  rules: inventory={summary.rules_synced}, new_hits=+{summary.rule_usage_deltas}, "
         f"benchmark={format_ns(summary.benchmark_ns)}, anomalies={summary.anomalies_recorded}"
     )
-    if args.period == "last-month":
+    if args.period != "today":
         today = date.today()
-        first = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
-        print(f"  note: use `report --days {(today - first).days + 1}` or more to include last month")
+        first = today.replace(day=1)
+        if args.period == "last-month":
+            first = (first - timedelta(days=1)).replace(day=1)
+        print(f"  note: use `report --days {(today - first).days + 1}` or more to include {args.period}")
     return 0
 
 
@@ -144,6 +146,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
         probe_likely_cn=bool(args.probe_likely_cn),
         top_probe=args.top_probe,
         prober=prober,
+        probe_cache_path=args.probe_cache,
+        use_probe_cache=not args.no_probe_cache,
         include_html=bool(args.html),
         device_key=args.device,
     )
@@ -274,12 +278,20 @@ def _cmd_classify(args: argparse.Namespace) -> int:
         db.load_file(db_path)
 
     prober = _build_prober(args)
+    offline_cache = None
+    if not args.no_probe_cache and args.probe_cache and Path(args.probe_cache).exists():
+        offline_cache = ProbeCache(args.probe_cache, read_only=True)
     config = ClassifierConfig(
         enable_probe=bool(args.probe_cn),
         probe_likely_cn=bool(args.probe_likely_cn),
         max_probes=args.max_probes,
     )
-    classifier = CNClassifier(domain_db=db, prober=prober, config=config)
+    classifier = CNClassifier(
+        domain_db=db,
+        prober=prober,
+        probe_cache=offline_cache,
+        config=config,
+    )
 
     proc_counts = _parse_process_args(args.process or ())
     observations = _load_observations(args.domains, args.input, proc_counts)
@@ -394,6 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--top-probe", type=int, default=30, help="Max uncached L4 probes per report")
     p_rep.add_argument("--probe-backend", choices=("hybrid", "surge-cli", "doh"), default="hybrid")
     p_rep.add_argument("--probe-cache", default="data/probe_cache.db", help="L4 SQLite probe cache path")
+    p_rep.add_argument("--no-probe-cache", action="store_true", help="Ignore cached L4 results in probe_cache.db")
     p_rep.add_argument("--device", default=None, help="Optional device_key filter for multi-device DB")
     _add_surge_remote_args(p_rep)
     p_rep.set_defaults(func=_cmd_report)
@@ -427,6 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cls.add_argument("--probe-backend", choices=("hybrid", "surge-cli", "doh"), default="hybrid")
     p_cls.add_argument("--max-probes", type=int, default=30)
     p_cls.add_argument("--probe-cache", default="data/probe_cache.db")
+    p_cls.add_argument("--no-probe-cache", action="store_true", help="Ignore cached L4 results in probe_cache.db")
     _add_surge_remote_args(p_cls)
     p_cls.set_defaults(func=_cmd_classify)
 

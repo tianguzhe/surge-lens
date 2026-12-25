@@ -42,13 +42,24 @@ class Prober(Protocol):
 class ProbeCache:
     """SQLite-backed TTL cache for L4 probe results, isolated per probe backend."""
 
-    def __init__(self, db_path: str | Path, *, ttl_seconds: int = 7 * 86400) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        ttl_seconds: int = 7 * 86400,
+        read_only: bool = False,
+    ) -> None:
         self.db_path = Path(db_path)
         self.ttl_seconds = ttl_seconds
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self.read_only = read_only
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            uri = f"file:{self.db_path.resolve()}?mode=ro"
+            return sqlite3.connect(uri, uri=True)
         conn = sqlite3.connect(str(self.db_path))
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
@@ -97,22 +108,27 @@ class ProbeCache:
         require_geo: bool = False,
         now: float | None = None,
     ) -> ProbeResult | None:
+        if self.read_only and not self.db_path.exists():
+            return None
         current = time.time() if now is None else now
-        with self._connect() as conn:
-            if backend is not None:
-                row = conn.execute(
-                    "SELECT backend, payload_json, probed_at FROM probe_cache WHERE hostname = ? AND backend = ?",
-                    (hostname, backend),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    """
-                    SELECT backend, payload_json, probed_at FROM probe_cache
-                    WHERE hostname = ?
-                    ORDER BY probed_at DESC LIMIT 1
-                    """,
-                    (hostname,),
-                ).fetchone()
+        try:
+            with self._connect() as conn:
+                if backend is not None:
+                    row = conn.execute(
+                        "SELECT backend, payload_json, probed_at FROM probe_cache WHERE hostname = ? AND backend = ?",
+                        (hostname, backend),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT backend, payload_json, probed_at FROM probe_cache
+                        WHERE hostname = ?
+                        ORDER BY probed_at DESC LIMIT 1
+                        """,
+                        (hostname,),
+                    ).fetchone()
+        except sqlite3.OperationalError:
+            return None
         if row is None:
             return None
         row_backend, payload_json, probed_at = row
@@ -145,9 +161,41 @@ class ProbeCache:
         except Exception:  # noqa: BLE001
             return None
 
+    def get_offline_geo_result(self, hostname: str, *, now: float | None = None) -> ProbeResult | None:
+        """Read-only lookup of a valid geo-verified cached L4 probe (zero network, zero DNS).
+
+        Prefers `hybrid-doh+surge-geoip`, then `surge-cli`. Ignores geo-less `doh` entries.
+        """
+        for backend in ("hybrid-doh+surge-geoip", "surge-cli"):
+            hit = self.get(hostname, backend=backend, require_geo=True, now=now)
+            if hit is not None:
+                return hit
+        return None
+
+    def get_ip_geo(self, ip: str, *, now: float | None = None) -> IPGeoInfo | None:
+        """Read-only lookup of a cached GeoIP/ASN record for a public IP literal."""
+        hit = self.get(ip, backend="geoip", require_geo=True, now=now)
+        if hit is not None and hit.geo_records:
+            return hit.geo_records[0]
+        return None
+
+    def put_ip_geo(self, info: IPGeoInfo) -> None:
+        """Cache a single public IP literal GeoIP/ASN record."""
+        if self.read_only or not info.country_code:
+            return
+        self.put(
+            ProbeResult(
+                hostname=info.ip,
+                backend="geoip",
+                ips=(info.ip,),
+                geo_records=(info,),
+                probed_at=time.time(),
+            )
+        )
+
     def put(self, result: ProbeResult) -> None:
-        if result.error:
-            # Never poison the cache with transient network/CLI errors
+        if self.read_only or result.error:
+            # Never write in read-only mode or poison cache with transient errors
             return
         if (
             result.backend in ("hybrid-doh+surge-geoip", "surge-cli")
@@ -341,9 +389,16 @@ class SurgeCliProber:
 
     def probe_ip(self, ip: str) -> IPGeoInfo | None:
         """Query Surge's local GeoIP + ASN database (100% offline, zero DNS traffic)."""
+        if self.cache is not None:
+            cached = self.cache.get_ip_geo(ip)
+            if cached is not None:
+                return cached
         try:
             payload = self._run_raw("geoip", ip)
-            return _extract_geo_from_surge_json(ip, payload)
+            info = _extract_geo_from_surge_json(ip, payload)
+            if self.cache is not None and info.country_code:
+                self.cache.put_ip_geo(info)
+            return info
         except Exception:  # noqa: BLE001
             return None
 
@@ -550,7 +605,14 @@ class HybridProber:
         )
 
     def probe_ip(self, ip: str) -> IPGeoInfo | None:
-        return self.surge_cli.probe_ip(ip)
+        if self.cache is not None:
+            cached = self.cache.get_ip_geo(ip)
+            if cached is not None:
+                return cached
+        info = self.surge_cli.probe_ip(ip)
+        if self.cache is not None and info is not None and info.country_code:
+            self.cache.put_ip_geo(info)
+        return info
 
     def probe(self, hostname: str) -> ProbeResult:
         if self.cache is not None:

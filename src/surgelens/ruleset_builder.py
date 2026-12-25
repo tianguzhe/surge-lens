@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from surgelens.cn_detector.domain_db import parse_domain_rule_line
-from surgelens.cn_detector.domain_utils import iter_domain_suffixes, match_suffix_set
+from surgelens.cn_detector.domain_utils import (
+    iter_domain_suffixes,
+    match_suffix_set,
+    prune_redundant_domains,
+)
 from surgelens.cn_detector.rules_data import (
     CN_EXPLICIT_ALLOWLIST,
     GREY_ZONE_SUFFIXES,
@@ -129,6 +133,29 @@ def _is_blocked_by_set(domain: str, exclude_suffixes: set[str] | frozenset[str],
     return match_suffix_set(domain, exclude_suffixes) is not None
 
 
+def _filter_upstream_domains(
+    domains: set[str],
+    *,
+    builtin_excludes: frozenset[str],
+    custom_exclude_suffixes: set[str],
+    custom_exclude_exacts: set[str],
+) -> tuple[set[str], int]:
+    """Strip polluted upstream entries while exempting explicit CN allowlist."""
+    kept: set[str] = set()
+    stripped = 0
+    for dom in domains:
+        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
+            stripped += 1
+        elif (
+            match_suffix_set(dom, CN_EXPLICIT_ALLOWLIST) is None
+            and _is_blocked_by_set(dom, builtin_excludes, set())
+        ):
+            stripped += 1
+        else:
+            kept.add(dom)
+    return kept, stripped
+
+
 def compile_tier_rules(
     *,
     tier: str,
@@ -145,34 +172,18 @@ def compile_tier_rules(
     raw_total = len(upstream_suffixes) + len(upstream_exacts)
     builtin_excludes = BUILTIN_UPSTREAM_EXCLUDES if strip_builtin_pollution else frozenset()
 
-    # 1. Filter upstream entries against built-in shield (exempting explicit CN allowlist) & custom_exclude
-    clean_suffixes: set[str] = set()
-    clean_exacts: set[str] = set()
-    stripped_pollution = 0
-
-    for dom in upstream_suffixes:
-        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
-            stripped_pollution += 1
-            continue
-        if (
-            match_suffix_set(dom, CN_EXPLICIT_ALLOWLIST) is None
-            and _is_blocked_by_set(dom, builtin_excludes, set())
-        ):
-            stripped_pollution += 1
-            continue
-        clean_suffixes.add(dom)
-
-    for dom in upstream_exacts:
-        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
-            stripped_pollution += 1
-            continue
-        if (
-            match_suffix_set(dom, CN_EXPLICIT_ALLOWLIST) is None
-            and _is_blocked_by_set(dom, builtin_excludes, set())
-        ):
-            stripped_pollution += 1
-            continue
-        clean_exacts.add(dom)
+    clean_suffixes, stripped_suf = _filter_upstream_domains(
+        upstream_suffixes,
+        builtin_excludes=builtin_excludes,
+        custom_exclude_suffixes=custom_exclude_suffixes,
+        custom_exclude_exacts=custom_exclude_exacts,
+    )
+    clean_exacts, stripped_ex = _filter_upstream_domains(
+        upstream_exacts,
+        builtin_excludes=builtin_excludes,
+        custom_exclude_suffixes=custom_exclude_suffixes,
+        custom_exclude_exacts=custom_exclude_exacts,
+    )
 
     # DOMAIN-SET / RULE-SET files cannot express "foo.com except keep.foo.com". Shipping foo.com would
     # silently send the excluded host DIRECT, so every parent suffix covering an exclusion is dropped.
@@ -186,53 +197,26 @@ def compile_tier_rules(
     dropped_parents = sorted((clean_suffixes | custom_direct_suffixes) & covering_parents)
     clean_suffixes -= covering_parents
 
-    # 2. Inject personal custom_direct entries (highest priority unless custom_exclude conflicts)
     custom_added = 0
-    for dom in custom_direct_suffixes - covering_parents:
-        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
-            continue
-        if dom not in clean_suffixes:
-            custom_added += 1
-        clean_suffixes.add(dom)
+    for src_set, dst_set in (
+        (custom_direct_suffixes - covering_parents, clean_suffixes),
+        (custom_direct_exacts, clean_exacts),
+    ):
+        for dom in src_set:
+            if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
+                continue
+            if dom not in dst_set:
+                custom_added += 1
+            dst_set.add(dom)
 
-    for dom in custom_direct_exacts:
-        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
-            continue
-        if dom not in clean_exacts:
-            custom_added += 1
-        clean_exacts.add(dom)
-
-    # 3. Prune redundant subdomains already covered by a parent suffix
-    pruned_redundant = 0
-    final_suffixes: list[str] = []
-    for dom in sorted(clean_suffixes, key=lambda d: (d.count("."), d)):
-        parts = dom.split(".")
-        covered = False
-        for idx in range(1, len(parts) - 1):
-            parent = ".".join(parts[idx:])
-            if parent in clean_suffixes:
-                covered = True
-                break
-        if covered:
-            pruned_redundant += 1
-        else:
-            final_suffixes.append(dom)
-
-    final_suffix_set = set(final_suffixes)
-    final_exacts: list[str] = []
-    for dom in sorted(clean_exacts):
-        if any(s in final_suffix_set for s in iter_domain_suffixes(dom, include_tld=False)):
-            pruned_redundant += 1
-        else:
-            final_exacts.append(dom)
-
-    final_suffixes.sort()
-    final_exacts.sort()
+    final_suffixes, final_exacts, pruned_redundant = prune_redundant_domains(
+        clean_suffixes, clean_exacts
+    )
 
     return TierBuildResult(
         tier=tier,
         raw_total=raw_total,
-        stripped_pollution=stripped_pollution,
+        stripped_pollution=stripped_suf + stripped_ex,
         pruned_redundant=pruned_redundant,
         custom_direct_added=custom_added,
         final_suffix_count=len(final_suffixes),

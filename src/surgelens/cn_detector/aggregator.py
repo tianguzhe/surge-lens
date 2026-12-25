@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from typing import Sequence
+from typing import Iterable, Sequence
 
 from surgelens.cn_detector.domain_utils import is_shared_multi_tenant_domain, iter_domain_suffixes
 from surgelens.cn_detector.models import (
@@ -14,7 +14,7 @@ from surgelens.cn_detector.models import (
     RuleSuggestionKind,
 )
 
-_CN_CLASSES: frozenset[Classification] = frozenset(
+CN_CLASSES: frozenset[Classification] = frozenset(
     {
         Classification.CONFIRMED_CN,
         Classification.PROBED_CN,
@@ -51,6 +51,7 @@ def aggregate_recommendations(
     include_decided: bool = False,
     include_local: bool = False,
     min_hits: int = 1,
+    keep_proxy_domains: Iterable[str] = (),
 ) -> list[AggregatedRecommendation]:
     """Aggregate host-level classifications into safe, deduplicated Surge rule recommendations.
 
@@ -65,6 +66,7 @@ def aggregate_recommendations(
        suggestions strictly to their confirmed subdomain / exact hostname.
     4. Exact (`DOMAIN`) matches are never dropped or widened into `DOMAIN-SUFFIX`.
     5. Only `CONFIRMED_CN` groups are marked `auto_direct=True` (per `plan.md` Section 5).
+    6. No suggested suffix ever covers a `keep_proxy_domains` entry, even one without traffic.
     """
     buckets: dict[str, list[tuple[DomainObservation, ClassificationResult]]] = defaultdict(list)
 
@@ -80,66 +82,31 @@ def aggregate_recommendations(
             bucket_key = res.root_domain
         buckets[bucket_key].append((obs, res))
 
+    keep_proxy = set(keep_proxy_domains)
     recommendations: list[AggregatedRecommendation] = []
     for bucket_key, entries in buckets.items():
-        cn_entries = [e for e in entries if e[1].classification in _CN_CLASSES]
+        cn_entries = [e for e in entries if e[1].classification in CN_CLASSES]
         protected_non_cn = [e for e in entries if e[1].classification in _NON_CN_PROTECTED_CLASSES]
         unknown_entries = [e for e in entries if e[1].classification == Classification.UNKNOWN]
         all_non_cn = protected_non_cn + unknown_entries
 
-        # Case A: Mixed CN + non-CN (OVERSEAS / GREY_ZONE / UNKNOWN) under the same root domain
-        if cn_entries and all_non_cn:
-            conflict_hosts = sorted({e[1].hostname for e in all_non_cn})
-            conflict_note = (
-                f"Mixed subdomains under {bucket_key}: non-CN sibling(s) "
-                f"{', '.join(conflict_hosts[:3])} — refused root DOMAIN-SUFFIX"
-            )
+        # Decided hosts are hidden from the report, but DOMAIN-SUFFIX,<parent>,DIRECT would still
+        # override a keep-proxy mark, so those marks take part in conflict detection.
+        kept = {d for d in keep_proxy if d.endswith("." + bucket_key)}
+
+        if cn_entries and (all_non_cn or kept):
             recommendations.extend(
-                _emit_cn_subgroups(
+                _emit_mixed_bucket(
                     bucket_key=bucket_key,
                     cn_entries=cn_entries,
+                    protected_non_cn=protected_non_cn,
+                    unknown_entries=unknown_entries,
+                    kept=kept,
                     min_hits=min_hits,
-                    non_cn_hosts=conflict_hosts,
-                    has_conflict=True,
-                    conflict_note=conflict_note,
                 )
             )
-            # Keep non-CN siblings visible in their own non-CN group(s)
-            if protected_non_cn:
-                prot_hits = sum(e[0].request_count for e in protected_non_cn)
-                if prot_hits >= min_hits:
-                    top_non_cn_class = max(
-                        (e[1].classification for e in protected_non_cn),
-                        key=lambda c: _CLASS_PRIORITY[c],
-                    )
-                    recommendations.append(
-                        _build_group(
-                            group_key=f"{bucket_key} (non-CN siblings)",
-                            entries=protected_non_cn,
-                            classification=top_non_cn_class,
-                            rule_kind=RuleSuggestionKind.NONE,
-                            rule_target="",
-                            has_conflict=True,
-                            conflict_note=conflict_note,
-                        )
-                    )
-            if unknown_entries:
-                unk_hits = sum(e[0].request_count for e in unknown_entries)
-                if unk_hits >= min_hits:
-                    recommendations.append(
-                        _build_group(
-                            group_key=f"{bucket_key} (unverified siblings)",
-                            entries=unknown_entries,
-                            classification=Classification.UNKNOWN,
-                            rule_kind=RuleSuggestionKind.NONE,
-                            rule_target="",
-                            has_conflict=True,
-                            conflict_note=conflict_note,
-                        )
-                    )
             continue
 
-        # Case B: Pure CN bucket (all entries are CN)
         if cn_entries:
             recommendations.extend(
                 _emit_cn_subgroups(
@@ -153,15 +120,10 @@ def aggregate_recommendations(
             )
             continue
 
-        # Case C: Pure non-CN bucket (GREY_ZONE / OVERSEAS / UNKNOWN / LOCAL)
         total_hits = sum(e[0].request_count for e in entries)
         if total_hits < min_hits:
             continue
-
-        best_class = max(
-            (e[1].classification for e in entries),
-            key=lambda c: _CLASS_PRIORITY[c],
-        )
+        best_class = max((e[1].classification for e in entries), key=lambda c: _CLASS_PRIORITY[c])
         recommendations.append(
             _build_group(
                 group_key=bucket_key,
@@ -182,6 +144,61 @@ def aggregate_recommendations(
         reverse=True,
     )
     return recommendations
+
+
+def _emit_mixed_bucket(
+    *,
+    bucket_key: str,
+    cn_entries: list[tuple[DomainObservation, ClassificationResult]],
+    protected_non_cn: list[tuple[DomainObservation, ClassificationResult]],
+    unknown_entries: list[tuple[DomainObservation, ClassificationResult]],
+    kept: set[str],
+    min_hits: int,
+) -> list[AggregatedRecommendation]:
+    """Handle a root domain containing both CN and non-CN / unknown / keep-proxy siblings."""
+    all_non_cn = protected_non_cn + unknown_entries
+    conflict_hosts = sorted({e[1].hostname for e in all_non_cn} | kept)
+    conflict_note = (
+        f"Mixed subdomains under {bucket_key}: {'keep-proxy or ' if kept else ''}non-CN sibling(s) "
+        f"{', '.join(conflict_hosts[:3])} — refused root DOMAIN-SUFFIX"
+    )
+    out = _emit_cn_subgroups(
+        bucket_key=bucket_key,
+        cn_entries=cn_entries,
+        min_hits=min_hits,
+        non_cn_hosts=conflict_hosts,
+        has_conflict=True,
+        conflict_note=conflict_note,
+    )
+    if protected_non_cn and sum(e[0].request_count for e in protected_non_cn) >= min_hits:
+        top_non_cn_class = max(
+            (e[1].classification for e in protected_non_cn),
+            key=lambda c: _CLASS_PRIORITY[c],
+        )
+        out.append(
+            _build_group(
+                group_key=f"{bucket_key} (non-CN siblings)",
+                entries=protected_non_cn,
+                classification=top_non_cn_class,
+                rule_kind=RuleSuggestionKind.NONE,
+                rule_target="",
+                has_conflict=True,
+                conflict_note=conflict_note,
+            )
+        )
+    if unknown_entries and sum(e[0].request_count for e in unknown_entries) >= min_hits:
+        out.append(
+            _build_group(
+                group_key=f"{bucket_key} (unverified siblings)",
+                entries=unknown_entries,
+                classification=Classification.UNKNOWN,
+                rule_kind=RuleSuggestionKind.NONE,
+                rule_target="",
+                has_conflict=True,
+                conflict_note=conflict_note,
+            )
+        )
+    return out
 
 
 def _emit_cn_subgroups(

@@ -10,8 +10,8 @@ from __future__ import annotations
 import csv
 import json
 import subprocess
-from dataclasses import dataclass, field
-from typing import Any, Iterator
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator
 
 from surgelens.cn_detector.prober import DEFAULT_SURGE_CLI_PATH
 
@@ -104,9 +104,15 @@ def canonical_rule_key(rule_line: str) -> str:
 
     # Handle compound logic rules (AND/OR/NOT) by keeping the full condition block
     if upper.startswith(("AND,", "OR,", "NOT,")):
-        last_paren = text.rfind(")")
-        if last_paren != -1:
-            return text[: last_paren + 1].strip()
+        # Stop where the condition block closes: policy names may contain parentheses too.
+        depth = 0
+        for idx, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[: idx + 1]
         return text
 
     try:
@@ -348,14 +354,30 @@ def parse_request_event(item: Any) -> RequestEvent | None:
     )
 
 
-def iter_json_stream(lines: Iterator[str]) -> Iterator[Any]:
-    """Incrementally parse NDJSON or multi-line JSON objects from a text stream."""
+def iter_json_stream(
+    lines: Iterator[str], *, on_discard: Callable[[str], None] | None = None
+) -> Iterator[Any]:
+    """Incrementally parse NDJSON or multi-line JSON objects from a text stream.
+
+    Text that cannot belong to an object is passed to `on_discard` and dropped: keeping it
+    buffered would make every later event unparseable for the rest of the session.
+    """
     buf: list[str] = []
+
+    def _discard(text: str) -> None:
+        if on_discard is not None:
+            on_discard(text.strip())
+
     decoder = json.JSONDecoder()
     for raw_line in lines:
         line = raw_line.strip()
         if not line:
             continue
+        # Nested braces of a pretty-printed object are indented, so "{" in the first column
+        # always starts a new record and whatever is still buffered was truncated.
+        if buf and raw_line.startswith("{"):
+            _discard("".join(buf))
+            buf = []
         # Fast path: single-line JSON object
         if not buf and line.startswith("{") and line.endswith("}"):
             try:
@@ -372,4 +394,7 @@ def iter_json_stream(lines: Iterator[str]) -> Iterator[Any]:
                 joined = joined[idx:].lstrip()
             except json.JSONDecodeError:
                 break
+        if joined and not joined.startswith("{"):
+            _discard(joined)
+            joined = ""
         buf = [joined] if joined else []

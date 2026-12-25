@@ -23,8 +23,8 @@
 | Surge CLI 命令 | 用途 | 触发 DNS？ |
 | :--- | :--- | :--- |
 | `surge-cli --raw dump traffic-stat-records today\|this-month` | 获取按 `host × policy × interface` 聚合的请求数与上下行流量 | 否 |
-| `surge-cli --raw rule match <host> 443` | 纯离线模拟规则匹配，精准识别该域名是否落入 `FINAL` 及命中的子规则 | 否 |
-| `surge-cli --raw dump rule-usage` | 获取当前规则集各条规则的累计命中计数 | 否 |
+| `surge-cli --raw rule match <host> 443` | 纯离线模拟规则匹配，识别该域名是否落入 `FINAL`；流量统计不含端口，已知时间服务器改用 123 端口模拟 | 否 |
+| `surge-cli --raw dump rule-usage` | 获取各条规则的命中计数（只累计到 Surge 上次收集为止，会定期清空） | 否 |
 | `surge-cli --raw benchmark rule-matching` | 测试当前完整规则集的最坏路径匹配平均耗时（纳秒） | 否 |
 | `surge-cli --raw watch request` | 可选实时流式订阅，获取完整 `hostname`、`rule`、`policy`、`process`、状态与流量 | 否 |
 | `surge-cli --raw dump profile` / `status` | 获取当前生效配置名、规则清单与引擎运行时间（用于检测引擎重启） | 否 |
@@ -44,18 +44,19 @@
   - 命中 → 标注为 **`CONFIRMED_CN`**（高置信漏网国内站，优先推荐加入直连）。
 
 ### L2：进程画像 + 国内云/CDN 静态特征（零网络、零泄露）
-- **进程画像**（`watch` 模式可用）：若陌生域名主要由已知国产桌面应用发起（如 `WeChat`、`Feishu`、`NeteaseMusic`、`QQ`、`Bilibili`、`UURemoteServer` 等，支持用户自定义增减），提升国内置信度。
+- **进程画像**（`watch` 模式可用）：若陌生域名主要由已知国产桌面应用发起（如 `WeChat`、`Feishu`、`NeteaseMusic`、`QQ`、`Bilibili`、`UURemoteServer` 等，可通过 `ClassifierConfig` 扩展，CLI 暂无入口），提升国内置信度。
 - **后缀与云特征**：`.cn` / `.com.cn` 以及国内主流云/CDN 特征后缀（如阿里云、腾讯云、火山引擎、网宿、华为云、B 站视频 CDN 等）。
 - 命中 → 标注为 **`LIKELY_CN`**（疑似国内站 / 国内 App 配套 CDN）。
 
 ### L3：跨国灰区保护名单（防误伤）
-- 内置并支持自定义跨国灰区服务清单（Apple、Microsoft、GitHub、Steam、Cloudflare、Akamai、Fastly、Adobe 等）。
+- 内置跨国灰区服务清单，可通过 `ClassifierConfig` 扩展（CLI 暂无入口）（Apple、Microsoft、GitHub、Steam、Cloudflare、Akamai、Fastly、Adobe 等）。
 - 命中 → 标注为 **`GREY_ZONE`**，**不自动建议加入 `DIRECT`**，提示人工按个人体验决策。
 
 ### L4：显式按需 GeoIP 核验（默认关闭，绝不自动运行）
-- 仅当用户手动执行 `report --probe-cn --top N` 时，对未命中 L1–L3 且请求量靠前的少量候选域名，调用国内加密 DNS / `surge-cli dns lookup` + `surge-cli geoip`：
-  - 若解析 IP 归属 `CN` 且属于国内运营商/云厂商 ASN → 标注为 **`PROBED_CN`**；
-  - 否则标注为 **`OVERSEAS`**。
+- 仅当用户手动执行 `report --probe-cn --top-probe N` 时，对未命中 L1–L3 且请求量靠前的少量候选域名，调用国内加密 DNS / `surge-cli dns lookup` + `surge-cli geoip`：
+  - 解析 IP 全部归属 `CN` → **`PROBED_CN`**（ASN 属于国内运营商/云厂商时置信度更高）；
+  - 国内外 IP 混合，或 CNAME 指向全球 CDN → **`GREY_ZONE`**；
+  - 全部在海外 → **`OVERSEAS`**；没有可用 IP 时保留原判定。
 
 ---
 
@@ -64,7 +65,8 @@
 ```text
 SurgeLens/
 ├── plan.md                 # 本设计文档
-├── surgelens.py            # 主程序入口（CLI）
+├── src/surgelens/          # 源码（入口 cli.py，命令 `uv run surgelens`）
+├── rules/                  # build-rules 的来源配置与产物（CI 每日更新）
 ├── data/
 │   ├── surgelens.db        # 本地 SQLite 数据库（忽略同步到云盘/Git）
 │   └── cn_domains.txt      # 离线全量国内域名参考库（用于 L1 离线比对）
@@ -74,7 +76,7 @@ SurgeLens/
 ### SQLite 表结构（按天聚合，避免体积膨胀）
 1. **`runs`**：记录每次 `snapshot` / `watch` 会话元数据（时间、模式、profile 名、engine uptime、`benchmark_ns`）。
 2. **`final_hits_daily`**：
-   - 主键：`(date, hostname, policy, process, source)`
+   - 主键：`(date, device_key, hostname, policy, process, source)`
    - 字段：`root_domain`、`rule_text`、`request_count`、`up_bytes`、`down_bytes`、`fail_count`、`first_seen`、`last_seen`
    - 写入策略：`watch` 模式下在内存聚合，每 30 秒批量 `UPSERT` 一次，单月库体积控制在数 MB 内。
 3. **`rule_usage_state` & `rule_usage_daily`**：
@@ -82,9 +84,9 @@ SurgeLens/
    - 存储上一次读取的 `(rule_key, last_counter, engine_uptime)`，按单调递增差值累计写入 `rule_usage_daily(date, rule_text, source_file, hit_delta)`：
      - 若 `current >= last`：`delta = current - last`
      - 若 `current < last`（发生重启/清零）：`delta = current`
-   - 从而保证跨重启长期命中率统计准确。
+   - 两次采样之间被 Surge 清空的命中无法补回，因此窗口内有命中记录的天数不足 7 天时，报告不列 0 命中规则。
 4. **`domain_decisions`**：
-   - 记录用户人工标记过的域名状态：`ignore` / `keep_proxy` / `added_direct` + 备注与时间，后续报告自动过滤或分区展示，避免反复刷屏。
+   - 记录用户人工标记过的域名状态：`ignore` / `keep_proxy` / `added_direct` + 备注与时间，后续报告自动过滤，避免反复刷屏；`keep_proxy` 域名仍参与冲突检测，建议规则不会用上级后缀覆盖它。
 
 ---
 
@@ -92,29 +94,37 @@ SurgeLens/
 
 ```bash
 # 1. 零常驻模式：拉取今日/本月流量统计，离线反查 FINAL 域名 + 规则命中率 + 匹配耗时
-python3 surgelens.py snapshot [--period today|this-month] [--top 300]
+uv run surgelens snapshot [--period today|this-month|last-month] [--top 300]
 
 # 2. 可选轻量实时监听：订阅 watch request（含进程名与失败统计），并定时采样 rule-usage
-python3 surgelens.py watch [--flush-interval 30] [--usage-interval 1800]
+uv run surgelens watch [--flush-interval 30] [--usage-interval 1800]
 
 # 3. 更新本地离线国内域名参考库（不改动 Surge 配置）
-python3 surgelens.py update-db
+uv run surgelens update-db
 
 # 4. 生成分流体检与优化报告
-python3 surgelens.py report [--days 14] [--min-hits 5] [--out reports/latest.md] [--html] [--probe-cn]
+uv run surgelens report [--days 14] [--min-hits 5] [--out reports/latest.md] [--html] [--probe-cn]
 
 # 5. 标记已人工审核的域名，避免下次报告重复提醒
-python3 surgelens.py mark <domain> <keep-proxy|added-direct|ignore>
+uv run surgelens mark <domain> <keep-proxy|added-direct|ignore>
+
+# 6. 直接判定指定域名（默认离线）
+uv run surgelens classify <domain>...
+
+# 7. 合并上游列表，构建国内直连规则集（CI 每日运行）
+uv run surgelens build-rules
 ```
 
+月累计数据无法按天拆分，只有 `report --days` 覆盖到当月 1 日时才会计入。
+
 ### 报告输出内容（3 张核心表 + 建议片段）
-1. **漏网国内站候选榜（`FINAL` 命中）**：按请求数/流量排序，显示根域、子域数、请求数、流量、常见进程、分级标签（`CONFIRMED_CN` / `LIKELY_CN` / `GREY_ZONE`）及原因。
+1. **漏网国内站候选榜（`FINAL` 命中）**：按请求数/流量排序，显示根域、子域数、请求数、流量、常见进程、分级标签（`CONFIRMED_CN` / `LIKELY_CN` / `GREY_ZONE`）及原因。低于 `--min-hits` 的国内域名单独列出，其他低频域名不显示。
 2. **规则命中率与性能体检**：
    - 当前 `benchmark rule-matching` 耗时（ns）及历史对比；
    - Top 15 高命中规则；
-   - 统计窗口内 **0 命中的僵尸规则列表**（排除 `FINAL` 与显式保留项）。
+   - 统计窗口内 **0 命中的僵尸规则列表**（排除 `FINAL`，至少需要 7 天命中记录）。
 3. **异常请求观察**：高频失败/超时域名与进程 Top 10（顺带发现失效订阅或失控后台探针）。
-4. **可直接复制的规则建议块**：仅针对 `CONFIRMED_CN` 按根域去重生成 `DOMAIN-SUFFIX,<root>,DIRECT,extended-matching`，供人工审阅后手动粘贴到 `surge.conf`。
+4. **可直接复制的规则建议块**：已确认的 `CONFIRMED_CN` 直接给出规则，待复核的以注释列出；只使用已确认的后缀范围，不会擅自放宽到整个根域，供人工审阅后手动粘贴到 `surge.conf`。
 
 ---
 

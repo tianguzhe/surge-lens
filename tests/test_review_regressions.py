@@ -212,7 +212,7 @@ class TestReviewRegressions(unittest.TestCase):
             )
             run_snapshot(c_today, db, period="today", snapshot_date="2026-12-24")
 
-            obs = db.query_final_observations(days=14, end_date="2026-12-24")
+            obs = db.query_final_observations(days=24, end_date="2026-12-24")
             self.assertEqual(len(obs), 1)
             self.assertEqual(obs[0].request_count, 300)
 
@@ -426,6 +426,85 @@ class TestReviewRegressions(unittest.TestCase):
             self.assertEqual(obs[0].request_count, 1)
             # Stderr was completely drained to EOF
             self.assertEqual(proc.stderr.read(), "")
+
+    def test_offline_report_reuses_probe_cache_readonly_without_network(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = SurgeLensDB(root / "surgelens.db")
+            cache_path = root / "probe_cache.db"
+
+            # Pre-populate probe_cache.db with:
+            # 1) hybrid CN domain, 2) hybrid US domain, 3) geo-less doh entry (must be ignored!), 4) IP geoip
+            cache = ProbeCache(cache_path)
+            cache.put(
+                ProbeResult(
+                    hostname="cached-cn.example.net",
+                    backend="hybrid-doh+surge-geoip",
+                    ips=("114.80.10.20",),
+                    geo_records=(IPGeoInfo(ip="114.80.10.20", country_code="CN", asn=4134),),
+                )
+            )
+            cache.put(
+                ProbeResult(
+                    hostname="cached-us.example.net",
+                    backend="hybrid-doh+surge-geoip",
+                    ips=("8.8.8.8",),
+                    geo_records=(IPGeoInfo(ip="8.8.8.8", country_code="US", asn=15169),),
+                )
+            )
+            cache.put(
+                ProbeResult(
+                    hostname="doh-only.example.net",
+                    backend="doh",
+                    ips=("1.2.3.4",),
+                    geo_records=(),
+                )
+            )
+            cache.put_ip_geo(IPGeoInfo(ip="34.102.215.99", country_code="US", asn=15169))
+
+            db.upsert_final_hits(
+                [
+                    FinalHitRow("2026-12-24", "cached-cn.example.net", "Proxy", "Dia", "snapshot:today", "example.net", "FINAL", 20),
+                    FinalHitRow("2026-12-24", "cached-us.example.net", "Proxy", "Dia", "snapshot:today", "example.net", "FINAL", 20),
+                    FinalHitRow("2026-12-24", "doh-only.example.net", "Proxy", "Dia", "snapshot:today", "example.net", "FINAL", 20),
+                    FinalHitRow("2026-12-24", "34.102.215.99", "Proxy", "Lark", "snapshot:today", "", "FINAL", 20),
+                ],
+                mode="replace",
+            )
+
+            from surgelens.pipeline import generate_report
+
+            # Default offline report (probe_cn=False, prober=None) reuses valid cache read-only!
+            rep = generate_report(
+                db,
+                days=1,
+                min_hits=5,
+                cn_db_path=root / "nonexistent.txt",
+                probe_cn=False,
+                prober=None,
+                end_date="2026-12-24",
+            )
+            self.assertEqual(rep.cached_probe_hits, 3)
+            self.assertIn("已只读复用缓存 3 条", rep.markdown)
+
+            by_host = {h: r.classification for r in rep.recommendations for h in r.hostnames}
+            self.assertEqual(by_host["cached-cn.example.net"], Classification.PROBED_CN)
+            self.assertEqual(by_host["cached-us.example.net"], Classification.OVERSEAS)
+            self.assertEqual(by_host["34.102.215.99"], Classification.OVERSEAS)
+            # Geo-less doh entry ignored -> stays UNKNOWN
+            self.assertEqual(by_host["doh-only.example.net"], Classification.UNKNOWN)
+
+            # Opting out via use_probe_cache=False returns all to UNKNOWN
+            rep_no_cache = generate_report(
+                db,
+                days=1,
+                min_hits=5,
+                cn_db_path=root / "nonexistent.txt",
+                probe_cn=False,
+                use_probe_cache=False,
+                end_date="2026-12-24",
+            )
+            self.assertEqual(rep_no_cache.cached_probe_hits, 0)
 
 
 if __name__ == "__main__":

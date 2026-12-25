@@ -51,6 +51,10 @@ _REASON_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"(?:Exclusively|Mainly) hit by CN super-app\(s\):? \(?(.+?)[,(].*", r"主要由国产应用 \1 发起"),
     (r"Public IP literal .*", "直接访问公网 IP，无法生成域名规则"),
     (
+        r"Mixed subdomains under (\S+): keep-proxy or non-CN sibling\(s\) (.+) — refused root DOMAIN-SUFFIX",
+        r"\1 下有你标记为走代理或未确认为国内的子域（\2），所以不放行整个根域",
+    ),
+    (
         r"Mixed subdomains under (\S+): non-CN sibling\(s\) (.+) — refused root DOMAIN-SUFFIX",
         r"\1 下还有未确认为国内的子域（\2），所以不放行整个根域",
     ),
@@ -263,6 +267,11 @@ def _render_top_rules(report: AuditReport) -> str:
 
 
 def _render_idle_rules(report: AuditReport) -> str:
+    if not report.idle_rules_reliable:
+        return (
+            f'<p class="none">只有 {report.rule_sample_days} 天的命中记录，不足 7 天，暂不列出。'
+            "Surge 会定期清空计数器，持续运行 surgelens watch 可以积累数据。</p>"
+        )
     if not report.zombie_rules:
         return '<p class="none">没有未命中的规则，或尚未同步规则清单。</p>'
     items = []
@@ -321,7 +330,7 @@ def render_static_html_report(report: AuditReport) -> str:
         context.insert(0, latest.device_name)
     context.append("已启用联网核验" if report.probe_enabled else "离线生成，未发起 DNS 查询")
 
-    list_note = f"只列出请求数不少于 {report.min_hits} 次的域名。"
+    list_note = f"只列出请求数不少于 {report.min_hits} 次的域名，国内站点不受此限。"
     if report.cn_db_entries:
         list_note += f"比对了 {report.cn_db_entries:,} 条国内域名。"
     else:
@@ -346,7 +355,7 @@ def render_static_html_report(report: AuditReport) -> str:
         "rows": _render_rows(report),
         "benchmark": _render_benchmark(report),
         "top_rules": _render_top_rules(report),
-        "idle_title": f"{len(report.zombie_rules)} 条规则没有命中",
+        "idle_title": f"{len(report.zombie_rules)} 条规则没有命中" if report.idle_rules_reliable else "没有命中的规则",
         "idle_rules": _render_idle_rules(report),
         "anomalies": _render_anomalies(report),
         "data": _payload(report),

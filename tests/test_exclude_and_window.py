@@ -51,7 +51,7 @@ class MonthlyWindowTests(unittest.TestCase):
 
     def test_this_month_snapshot_is_dropped_once_its_month_is_over(self) -> None:
         source = "snapshot:this-month:2026-11"
-        self.assertEqual(self._hits(source, "2026-11-28", days=14, end="2026-11-28"), [100])
+        self.assertEqual(self._hits(source, "2026-11-28", days=28, end="2026-11-28"), [100])
         self.assertEqual(self._hits(source, "2026-11-28", days=14, end="2026-12-05"), [])
 
 

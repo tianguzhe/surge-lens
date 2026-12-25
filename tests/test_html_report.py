@@ -28,6 +28,7 @@ def _report(**kw) -> AuditReport:
     values = dict(
         generated_at="2026-01-01 00:00:00", days=14, min_hits=5, probe_enabled=False, cn_db_entries=1,
         recommendations=[], top_rules=[], zombie_rules=[], benchmarks=[], anomalies=[], decisions={}, markdown="",
+        rule_sample_days=7,
     )
     return AuditReport(**(values | kw))
 

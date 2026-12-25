@@ -15,7 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from surgelens.cn_detector.domain_utils import iter_domain_suffixes, normalize_host
+from surgelens.cn_detector.domain_utils import (
+    iter_domain_suffixes,
+    normalize_host,
+    prune_redundant_domains,
+)
 
 DEFAULT_CN_DOMAIN_SOURCES: tuple[str, ...] = (
     # ChinaMax_Domain.list (Blackmatrix7) - broad coverage (~110k domains)
@@ -185,41 +189,18 @@ class DomainDatabase:
         Redundant subdomains already covered by a parent suffix are pruned to keep
         the local file compact and fast to load.
         """
-        pruned_suffixes: list[str] = []
-        for domain in sorted(self._suffix_domains, key=lambda d: (d.count("."), d)):
-            if self.is_excluded(domain):
-                continue
-            # Check if a shorter parent suffix is already present
-            parts = domain.split(".")
-            covered = False
-            for idx in range(1, len(parts) - 1):
-                parent = ".".join(parts[idx:])
-                if parent in self._suffix_domains and not self.is_excluded(parent):
-                    covered = True
-                    break
-            if not covered:
-                pruned_suffixes.append(domain)
-
-        pruned_exact: list[str] = []
-        suffix_set = set(pruned_suffixes)
-        for domain in sorted(self._exact_domains):
-            if self.is_excluded(domain):
-                continue
-            if any(s in suffix_set for s in iter_domain_suffixes(domain)):
-                continue
-            pruned_exact.append(domain)
+        active_suffixes = {d for d in self._suffix_domains if not self.is_excluded(d)}
+        active_exacts = {d for d in self._exact_domains if not self.is_excluded(d)}
+        pruned_suffixes, pruned_exact, _ = prune_redundant_domains(active_suffixes, active_exacts)
 
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         lines: list[str] = [
             "# SurgeLens canonical offline CN domain reference database",
             f"# Suffix entries: {len(pruned_suffixes)}, Exact entries: {len(pruned_exact)}",
+            *pruned_suffixes,
+            *(f"full:{d}" for d in pruned_exact),
         ]
-        for d in sorted(pruned_suffixes):
-            lines.append(d)
-        for d in sorted(pruned_exact):
-            lines.append(f"full:{d}")
-
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return len(pruned_suffixes) + len(pruned_exact)
 

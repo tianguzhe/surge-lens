@@ -1,6 +1,6 @@
 """SQLite storage layer for SurgeLens (multi-device isolated, restart-safe, period-safe, atomic).
 
-Schema v2 (auto-migrates lossless from v1):
+Schema v2 (auto-migrates lossless from v1 in a single atomic transaction):
 - `runs`: audit session metadata, profile, device_key/device_name, engine uptime, benchmark_ns
 - `final_hits_daily`: PK (date, device_key, hostname, policy, process, source)
 - `rule_usage_state`: PK (device_key, rule_key) — prevents cross-device counter corruption
@@ -13,7 +13,7 @@ Schema v2 (auto-migrates lossless from v1):
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Mapping
@@ -75,6 +75,163 @@ class BenchmarkPoint:
     device_key: str = ""
 
 
+@dataclass(slots=True)
+class _TrafficBucket:
+    """Typed traffic accumulator replacing deeply nested untyped dicts."""
+
+    req: int = 0
+    up: int = 0
+    down: int = 0
+    fail: int = 0
+    procs: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def total_bytes(self) -> int:
+        return self.up + self.down
+
+    def add(self, req: int, up: int, down: int, fail: int, proc: str) -> None:
+        self.req += req
+        self.up += up
+        self.down += down
+        self.fail += fail
+        if proc and proc != "-" and proc.upper() != "UNKNOWN":
+            self.procs[proc] = self.procs.get(proc, 0) + max(1, req)
+
+
+# ---------------------------------------------------------------------------
+# Schema DDL & v1 -> v2 Migration Definitions (Single Source of Truth)
+# ---------------------------------------------------------------------------
+_DDL_TABLES: dict[str, str] = {
+    "runs": """
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT DEFAULT '',
+            mode TEXT NOT NULL,
+            profile_name TEXT DEFAULT '',
+            device_name TEXT DEFAULT '',
+            device_key TEXT DEFAULT '',
+            engine_start_time REAL DEFAULT 0,
+            engine_uptime REAL DEFAULT 0,
+            benchmark_ns INTEGER DEFAULT 0,
+            period TEXT DEFAULT '',
+            notes TEXT DEFAULT ''
+        )
+    """,
+    "final_hits_daily": """
+        CREATE TABLE IF NOT EXISTS final_hits_daily (
+            date TEXT NOT NULL,
+            device_key TEXT NOT NULL DEFAULT 'local',
+            hostname TEXT NOT NULL,
+            policy TEXT NOT NULL,
+            process TEXT NOT NULL,
+            source TEXT NOT NULL,
+            root_domain TEXT NOT NULL,
+            rule_text TEXT DEFAULT 'FINAL',
+            request_count INTEGER NOT NULL DEFAULT 0,
+            up_bytes INTEGER NOT NULL DEFAULT 0,
+            down_bytes INTEGER NOT NULL DEFAULT 0,
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            PRIMARY KEY (date, device_key, hostname, policy, process, source)
+        )
+    """,
+    "rule_usage_state": """
+        CREATE TABLE IF NOT EXISTS rule_usage_state (
+            device_key TEXT NOT NULL DEFAULT 'local',
+            rule_key TEXT NOT NULL,
+            last_counter INTEGER NOT NULL,
+            engine_start_time REAL NOT NULL DEFAULT 0,
+            engine_uptime REAL NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (device_key, rule_key)
+        )
+    """,
+    "rule_usage_daily": """
+        CREATE TABLE IF NOT EXISTS rule_usage_daily (
+            date TEXT NOT NULL,
+            device_key TEXT NOT NULL DEFAULT 'local',
+            rule_key TEXT NOT NULL,
+            rule_text TEXT NOT NULL,
+            source_file TEXT DEFAULT '',
+            hit_delta INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (date, device_key, rule_key)
+        )
+    """,
+    "profile_rules": """
+        CREATE TABLE IF NOT EXISTS profile_rules (
+            device_key TEXT NOT NULL DEFAULT 'local',
+            profile_name TEXT NOT NULL,
+            rule_key TEXT NOT NULL,
+            rule_text TEXT NOT NULL,
+            line_order INTEGER NOT NULL DEFAULT 0,
+            last_seen_at TEXT NOT NULL,
+            PRIMARY KEY (device_key, profile_name, rule_key)
+        )
+    """,
+    "domain_decisions": """
+        CREATE TABLE IF NOT EXISTS domain_decisions (
+            domain TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            updated_at TEXT NOT NULL
+        )
+    """,
+    "anomaly_hits_daily": """
+        CREATE TABLE IF NOT EXISTS anomaly_hits_daily (
+            date TEXT NOT NULL,
+            device_key TEXT NOT NULL DEFAULT 'local',
+            hostname TEXT NOT NULL,
+            process TEXT NOT NULL,
+            policy TEXT NOT NULL,
+            rule_text TEXT DEFAULT '',
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            last_remark TEXT DEFAULT '',
+            last_seen TEXT NOT NULL,
+            PRIMARY KEY (date, device_key, hostname, process, policy)
+        )
+    """,
+}
+
+_DDL_INDEXES: dict[str, str] = {
+    "final_hits_daily": "CREATE INDEX IF NOT EXISTS idx_final_hits_date ON final_hits_daily (date)",
+    "rule_usage_daily": "CREATE INDEX IF NOT EXISTS idx_rule_usage_date ON rule_usage_daily (date)",
+}
+
+# (table_name, target_columns_sql, select_columns_sql)
+_V1_TABLE_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    (
+        "final_hits_daily",
+        "date, device_key, hostname, policy, process, source, root_domain, rule_text, "
+        "request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen",
+        f"date, '{DEFAULT_DEVICE_KEY}', hostname, policy, process, source, root_domain, rule_text, "
+        "request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen",
+    ),
+    (
+        "rule_usage_state",
+        "device_key, rule_key, last_counter, engine_start_time, engine_uptime, updated_at",
+        f"'{DEFAULT_DEVICE_KEY}', rule_key, last_counter, engine_start_time, engine_uptime, updated_at",
+    ),
+    (
+        "rule_usage_daily",
+        "date, device_key, rule_key, rule_text, source_file, hit_delta",
+        f"date, '{DEFAULT_DEVICE_KEY}', rule_key, rule_text, source_file, hit_delta",
+    ),
+    (
+        "profile_rules",
+        "device_key, profile_name, rule_key, rule_text, line_order, last_seen_at",
+        f"'{DEFAULT_DEVICE_KEY}', profile_name, rule_key, rule_text, line_order, last_seen_at",
+    ),
+    (
+        "anomaly_hits_daily",
+        "date, device_key, hostname, process, policy, rule_text, fail_count, request_count, last_remark, last_seen",
+        f"date, '{DEFAULT_DEVICE_KEY}', hostname, process, policy, rule_text, fail_count, request_count, last_remark, last_seen",
+    ),
+)
+
+
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -83,13 +240,40 @@ def today_str() -> str:
     return date.today().isoformat()
 
 
+def _date_window(days: int, end_date: str | None) -> tuple[str, str]:
+    end = date.fromisoformat(end_date) if end_date else date.today()
+    start = end - timedelta(days=max(1, days) - 1)
+    return start.isoformat(), end.isoformat()
+
+
+def _device_clause(device_key: str | None) -> tuple[str, tuple[object, ...]]:
+    if device_key:
+        return " AND device_key = ?", (device_key,)
+    return "", ()
+
+
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-    return {str(r[1]) for r in rows}
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _execute_statements(conn: sqlite3.Connection, script: str) -> None:
+    """Run `;`-separated statements in the open transaction (`executescript` would commit it first)."""
+    for statement in script.split(";"):
+        if statement.strip():
+            conn.execute(statement)
 
 
 def _is_monthly_cumulative_source(source: str) -> bool:
     return source.startswith(("snapshot:this-month", "snapshot:last-month"))
+
+
+def _monthly_snapshot_covered(source: str, month: str, start_iso: str, end_iso: str) -> bool:
+    """Monthly cumulative snapshots count only when the query window covers the month from day 1."""
+    if start_iso > f"{month}-01":
+        return False
+    if source.startswith("snapshot:this-month") and end_iso[:7] != month:
+        return False
+    return True
 
 
 def _month_bucket_for_row(day: str, source: str) -> str:
@@ -99,13 +283,55 @@ def _month_bucket_for_row(day: str, source: str) -> str:
         return parts[2]
     if source == "snapshot:last-month":
         try:
-            d = date.fromisoformat(day)
-            first = d.replace(day=1)
-            prev_last = first - timedelta(days=1)
+            prev_last = date.fromisoformat(day).replace(day=1) - timedelta(days=1)
             return prev_last.strftime("%Y-%m")
         except ValueError:
             pass
     return day[:7]
+
+
+def _pick_winning_bucket(src_map: Mapping[str, _TrafficBucket]) -> _TrafficBucket:
+    return max(src_map.values(), key=lambda b: (b.req, b.total_bytes))
+
+
+def _merge_device_month_traffic(
+    daily_days: Mapping[str, Mapping[str, _TrafficBucket]],
+    monthly_days: Mapping[str, Mapping[str, _TrafficBucket]],
+) -> _TrafficBucket:
+    """Combine daily rows and cumulative monthly snapshots for one `(device, month)` without double counting."""
+    daily_sum = _TrafficBucket()
+    for src_map in daily_days.values():
+        best_day = _pick_winning_bucket(src_map)
+        daily_sum.req += max(b.req for b in src_map.values())
+        daily_sum.up += max(b.up for b in src_map.values())
+        daily_sum.down += max(b.down for b in src_map.values())
+        daily_sum.fail += max(b.fail for b in src_map.values())
+        for proc, cnt in best_day.procs.items():
+            daily_sum.procs[proc] = daily_sum.procs.get(proc, 0) + cnt
+
+    monthly_latest = _TrafficBucket()
+    if monthly_days:
+        latest_day = max(monthly_days.keys())
+        best_m = _pick_winning_bucket(monthly_days[latest_day])
+        monthly_latest = _TrafficBucket(
+            req=best_m.req,
+            up=best_m.up,
+            down=best_m.down,
+            fail=best_m.fail,
+            procs=dict(best_m.procs),
+        )
+
+    prefer_monthly = monthly_latest.req > daily_sum.req or (
+        monthly_latest.req == daily_sum.req and monthly_latest.total_bytes > daily_sum.total_bytes
+    )
+    chosen_procs = (monthly_latest.procs or daily_sum.procs) if prefer_monthly else (daily_sum.procs or monthly_latest.procs)
+    return _TrafficBucket(
+        req=monthly_latest.req if prefer_monthly else daily_sum.req,
+        up=max(monthly_latest.up, daily_sum.up),
+        down=max(monthly_latest.down, daily_sum.down),
+        fail=max(monthly_latest.fail, daily_sum.fail),
+        procs=dict(chosen_procs),
+    )
 
 
 class SurgeLensDB:
@@ -125,240 +351,36 @@ class SurgeLensDB:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            # 1. Create fresh v2 tables if they don't exist yet
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT DEFAULT '',
-                    mode TEXT NOT NULL,
-                    profile_name TEXT DEFAULT '',
-                    device_name TEXT DEFAULT '',
-                    device_key TEXT DEFAULT '',
-                    engine_start_time REAL DEFAULT 0,
-                    engine_uptime REAL DEFAULT 0,
-                    benchmark_ns INTEGER DEFAULT 0,
-                    period TEXT DEFAULT '',
-                    notes TEXT DEFAULT ''
-                );
-
-                CREATE TABLE IF NOT EXISTS final_hits_daily (
-                    date TEXT NOT NULL,
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    hostname TEXT NOT NULL,
-                    policy TEXT NOT NULL,
-                    process TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    root_domain TEXT NOT NULL,
-                    rule_text TEXT DEFAULT 'FINAL',
-                    request_count INTEGER NOT NULL DEFAULT 0,
-                    up_bytes INTEGER NOT NULL DEFAULT 0,
-                    down_bytes INTEGER NOT NULL DEFAULT 0,
-                    fail_count INTEGER NOT NULL DEFAULT 0,
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL,
-                    PRIMARY KEY (date, device_key, hostname, policy, process, source)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_final_hits_date
-                    ON final_hits_daily (date);
-
-                CREATE TABLE IF NOT EXISTS rule_usage_state (
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    rule_key TEXT NOT NULL,
-                    last_counter INTEGER NOT NULL,
-                    engine_start_time REAL NOT NULL DEFAULT 0,
-                    engine_uptime REAL NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (device_key, rule_key)
-                );
-
-                CREATE TABLE IF NOT EXISTS rule_usage_daily (
-                    date TEXT NOT NULL,
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    rule_key TEXT NOT NULL,
-                    rule_text TEXT NOT NULL,
-                    source_file TEXT DEFAULT '',
-                    hit_delta INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (date, device_key, rule_key)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_rule_usage_date
-                    ON rule_usage_daily (date);
-
-                CREATE TABLE IF NOT EXISTS profile_rules (
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    profile_name TEXT NOT NULL,
-                    rule_key TEXT NOT NULL,
-                    rule_text TEXT NOT NULL,
-                    line_order INTEGER NOT NULL DEFAULT 0,
-                    last_seen_at TEXT NOT NULL,
-                    PRIMARY KEY (device_key, profile_name, rule_key)
-                );
-
-                CREATE TABLE IF NOT EXISTS domain_decisions (
-                    domain TEXT PRIMARY KEY,
-                    action TEXT NOT NULL,
-                    note TEXT DEFAULT '',
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS anomaly_hits_daily (
-                    date TEXT NOT NULL,
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    hostname TEXT NOT NULL,
-                    process TEXT NOT NULL,
-                    policy TEXT NOT NULL,
-                    rule_text TEXT DEFAULT '',
-                    fail_count INTEGER NOT NULL DEFAULT 0,
-                    request_count INTEGER NOT NULL DEFAULT 0,
-                    last_remark TEXT DEFAULT '',
-                    last_seen TEXT NOT NULL,
-                    PRIMARY KEY (date, device_key, hostname, process, policy)
-                );
-                """
-            )
-            # 2. Lossless in-place migration if opening an existing v1 database
+            full_ddl = ";\n".join((*_DDL_TABLES.values(), *_DDL_INDEXES.values())) + ";"
+            conn.executescript(full_ddl)
             self._migrate_v1_to_v2(conn)
 
     def _migrate_v1_to_v2(self, conn: sqlite3.Connection) -> None:
         """Atomically migrate v1 tables lacking `device_key` into v2 multi-device schema."""
-        # runs.device_key
+        checked = ("runs", *(t for t, _, _ in _V1_TABLE_MIGRATIONS))
+        if all("device_key" in _table_columns(conn, t) for t in checked):
+            return
+
+        # One explicit transaction for every table: a crash must not strand rows in a *_v1 table.
+        conn.execute("BEGIN IMMEDIATE")
         if "device_key" not in _table_columns(conn, "runs"):
             conn.execute("ALTER TABLE runs ADD COLUMN device_key TEXT DEFAULT ''")
 
-        # Determine fallback legacy device_key (keep 'local' for clean deterministic compatibility)
-        legacy_dev = DEFAULT_DEVICE_KEY
-
-        if "device_key" not in _table_columns(conn, "final_hits_daily"):
-            conn.executescript(
+        for table, target_cols, select_cols in _V1_TABLE_MIGRATIONS:
+            if "device_key" in _table_columns(conn, table):
+                continue
+            create_sql = _DDL_TABLES[table].replace("IF NOT EXISTS ", "")
+            index_sql = _DDL_INDEXES.get(table, "")
+            _execute_statements(
+                conn,
                 f"""
-                ALTER TABLE final_hits_daily RENAME TO final_hits_daily_v1;
-                CREATE TABLE final_hits_daily (
-                    date TEXT NOT NULL,
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    hostname TEXT NOT NULL,
-                    policy TEXT NOT NULL,
-                    process TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    root_domain TEXT NOT NULL,
-                    rule_text TEXT DEFAULT 'FINAL',
-                    request_count INTEGER NOT NULL DEFAULT 0,
-                    up_bytes INTEGER NOT NULL DEFAULT 0,
-                    down_bytes INTEGER NOT NULL DEFAULT 0,
-                    fail_count INTEGER NOT NULL DEFAULT 0,
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL,
-                    PRIMARY KEY (date, device_key, hostname, policy, process, source)
-                );
-                CREATE INDEX IF NOT EXISTS idx_final_hits_date ON final_hits_daily (date);
-                INSERT OR REPLACE INTO final_hits_daily (
-                    date, device_key, hostname, policy, process, source, root_domain, rule_text,
-                    request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen
-                )
-                SELECT
-                    date, '{legacy_dev}', hostname, policy, process, source, root_domain, rule_text,
-                    request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen
-                FROM final_hits_daily_v1;
-                DROP TABLE final_hits_daily_v1;
-                """
-            )
-
-        if "device_key" not in _table_columns(conn, "rule_usage_state"):
-            conn.executescript(
-                f"""
-                ALTER TABLE rule_usage_state RENAME TO rule_usage_state_v1;
-                CREATE TABLE rule_usage_state (
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    rule_key TEXT NOT NULL,
-                    last_counter INTEGER NOT NULL,
-                    engine_start_time REAL NOT NULL DEFAULT 0,
-                    engine_uptime REAL NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (device_key, rule_key)
-                );
-                INSERT OR REPLACE INTO rule_usage_state (
-                    device_key, rule_key, last_counter, engine_start_time, engine_uptime, updated_at
-                )
-                SELECT '{legacy_dev}', rule_key, last_counter, engine_start_time, engine_uptime, updated_at
-                FROM rule_usage_state_v1;
-                DROP TABLE rule_usage_state_v1;
-                """
-            )
-
-        if "device_key" not in _table_columns(conn, "rule_usage_daily"):
-            conn.executescript(
-                f"""
-                ALTER TABLE rule_usage_daily RENAME TO rule_usage_daily_v1;
-                CREATE TABLE rule_usage_daily (
-                    date TEXT NOT NULL,
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    rule_key TEXT NOT NULL,
-                    rule_text TEXT NOT NULL,
-                    source_file TEXT DEFAULT '',
-                    hit_delta INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (date, device_key, rule_key)
-                );
-                CREATE INDEX IF NOT EXISTS idx_rule_usage_date ON rule_usage_daily (date);
-                INSERT OR REPLACE INTO rule_usage_daily (
-                    date, device_key, rule_key, rule_text, source_file, hit_delta
-                )
-                SELECT date, '{legacy_dev}', rule_key, rule_text, source_file, hit_delta
-                FROM rule_usage_daily_v1;
-                DROP TABLE rule_usage_daily_v1;
-                """
-            )
-
-        if "device_key" not in _table_columns(conn, "profile_rules"):
-            conn.executescript(
-                f"""
-                ALTER TABLE profile_rules RENAME TO profile_rules_v1;
-                CREATE TABLE profile_rules (
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    profile_name TEXT NOT NULL,
-                    rule_key TEXT NOT NULL,
-                    rule_text TEXT NOT NULL,
-                    line_order INTEGER NOT NULL DEFAULT 0,
-                    last_seen_at TEXT NOT NULL,
-                    PRIMARY KEY (device_key, profile_name, rule_key)
-                );
-                INSERT OR REPLACE INTO profile_rules (
-                    device_key, profile_name, rule_key, rule_text, line_order, last_seen_at
-                )
-                SELECT '{legacy_dev}', profile_name, rule_key, rule_text, line_order, last_seen_at
-                FROM profile_rules_v1;
-                DROP TABLE profile_rules_v1;
-                """
-            )
-
-        if "device_key" not in _table_columns(conn, "anomaly_hits_daily"):
-            conn.executescript(
-                f"""
-                ALTER TABLE anomaly_hits_daily RENAME TO anomaly_hits_daily_v1;
-                CREATE TABLE anomaly_hits_daily (
-                    date TEXT NOT NULL,
-                    device_key TEXT NOT NULL DEFAULT 'local',
-                    hostname TEXT NOT NULL,
-                    process TEXT NOT NULL,
-                    policy TEXT NOT NULL,
-                    rule_text TEXT DEFAULT '',
-                    fail_count INTEGER NOT NULL DEFAULT 0,
-                    request_count INTEGER NOT NULL DEFAULT 0,
-                    last_remark TEXT DEFAULT '',
-                    last_seen TEXT NOT NULL,
-                    PRIMARY KEY (date, device_key, hostname, process, policy)
-                );
-                INSERT OR REPLACE INTO anomaly_hits_daily (
-                    date, device_key, hostname, process, policy, rule_text,
-                    fail_count, request_count, last_remark, last_seen
-                )
-                SELECT
-                    date, '{legacy_dev}', hostname, process, policy, rule_text,
-                    fail_count, request_count, last_remark, last_seen
-                FROM anomaly_hits_daily_v1;
-                DROP TABLE anomaly_hits_daily_v1;
-                """
+                ALTER TABLE {table} RENAME TO {table}_v1;
+                {create_sql};
+                {index_sql};
+                INSERT OR REPLACE INTO {table} ({target_cols})
+                SELECT {select_cols} FROM {table}_v1;
+                DROP TABLE {table}_v1;
+                """,
             )
 
     # ------------------------------------------------------------------
@@ -408,29 +430,18 @@ class SurgeLensDB:
     def get_benchmark_history(
         self, *, limit: int = 10, device_key: str | None = None
     ) -> list[BenchmarkPoint]:
+        dev_sql, dev_params = _device_clause(device_key)
         with self._connect() as conn:
-            if device_key:
-                rows = conn.execute(
-                    """
-                    SELECT started_at, profile_name, device_name, device_key, benchmark_ns
-                    FROM runs
-                    WHERE benchmark_ns > 0 AND device_key = ?
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (device_key, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT started_at, profile_name, device_name, device_key, benchmark_ns
-                    FROM runs
-                    WHERE benchmark_ns > 0
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT started_at, profile_name, device_name, device_key, benchmark_ns
+                FROM runs
+                WHERE benchmark_ns > 0{dev_sql}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (*dev_params, limit),
+            ).fetchall()
         return [
             BenchmarkPoint(
                 recorded_at=str(r["started_at"]),
@@ -456,36 +467,33 @@ class SurgeLensDB:
             return 0
         now = _now_iso()
         if mode == "increment":
-            sql = """
-                INSERT INTO final_hits_daily (
-                    date, device_key, hostname, policy, process, source, root_domain, rule_text,
-                    request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(date, device_key, hostname, policy, process, source) DO UPDATE SET
-                    rule_text = excluded.rule_text,
-                    request_count = final_hits_daily.request_count + excluded.request_count,
-                    up_bytes = final_hits_daily.up_bytes + excluded.up_bytes,
-                    down_bytes = final_hits_daily.down_bytes + excluded.down_bytes,
-                    fail_count = final_hits_daily.fail_count + excluded.fail_count,
-                    last_seen = excluded.last_seen
+            update_clause = """
+                rule_text = excluded.rule_text,
+                request_count = final_hits_daily.request_count + excluded.request_count,
+                up_bytes = final_hits_daily.up_bytes + excluded.up_bytes,
+                down_bytes = final_hits_daily.down_bytes + excluded.down_bytes,
+                fail_count = final_hits_daily.fail_count + excluded.fail_count,
+                last_seen = excluded.last_seen
             """
         else:
-            sql = """
-                INSERT INTO final_hits_daily (
-                    date, device_key, hostname, policy, process, source, root_domain, rule_text,
-                    request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(date, device_key, hostname, policy, process, source) DO UPDATE SET
-                    root_domain = excluded.root_domain,
-                    rule_text = excluded.rule_text,
-                    request_count = excluded.request_count,
-                    up_bytes = excluded.up_bytes,
-                    down_bytes = excluded.down_bytes,
-                    fail_count = MAX(final_hits_daily.fail_count, excluded.fail_count),
-                    last_seen = excluded.last_seen
+            update_clause = """
+                root_domain = excluded.root_domain,
+                rule_text = excluded.rule_text,
+                request_count = excluded.request_count,
+                up_bytes = excluded.up_bytes,
+                down_bytes = excluded.down_bytes,
+                fail_count = MAX(final_hits_daily.fail_count, excluded.fail_count),
+                last_seen = excluded.last_seen
             """
+        sql = f"""
+            INSERT INTO final_hits_daily (
+                date, device_key, hostname, policy, process, source, root_domain, rule_text,
+                request_count, up_bytes, down_bytes, fail_count, first_seen, last_seen
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date, device_key, hostname, policy, process, source) DO UPDATE SET
+                {update_clause}
+        """
         params = [
             (
                 r.date,
@@ -508,12 +516,7 @@ class SurgeLensDB:
         conn.executemany(sql, params)
         return len(params)
 
-    def upsert_final_hits(
-        self,
-        rows: Iterable[FinalHitRow],
-        *,
-        mode: str = "replace",
-    ) -> int:
+    def upsert_final_hits(self, rows: Iterable[FinalHitRow], *, mode: str = "replace") -> int:
         """Persist FINAL hit records (`replace` for snapshots, `increment` for watch)."""
         items = list(rows)
         if not items:
@@ -531,52 +534,27 @@ class SurgeLensDB:
         preserve_hosts: frozenset[str] | set[str] = frozenset(),
         replace_across_source: bool = False,
     ) -> int:
-        """Atomically replace snapshot rows while preserving hosts whose rule_match failed.
-
-        - When `replace_across_source=True` (used for monthly cumulative periods like
-          `snapshot:this-month:2026-12`), clears prior days' rows for the same `(device_key, source)`
-          so repeated monthly runs across days never duplicate counts.
-        - Runs DELETE + INSERT in a single SQLite transaction so crashes never wipe the day.
-        """
+        """Atomically replace snapshot rows while preserving hosts whose `rule_match` failed."""
         items = list(rows)
         dev = device_key or DEFAULT_DEVICE_KEY
         preserve = sorted(preserve_hosts)
 
+        where = "device_key = ? AND source = ?" if replace_across_source else "date = ? AND device_key = ? AND source = ?"
+        base_params: tuple[object, ...] = (dev, source) if replace_across_source else (day, dev, source)
+
         with self._connect() as conn:
-            if replace_across_source:
-                if preserve:
-                    placeholders = ",".join("?" for _ in preserve)
-                    conn.execute(
-                        f"DELETE FROM final_hits_daily WHERE device_key = ? AND source = ? "
-                        f"AND hostname NOT IN ({placeholders})",
-                        (dev, source, *preserve),
-                    )
-                else:
-                    conn.execute(
-                        "DELETE FROM final_hits_daily WHERE device_key = ? AND source = ?",
-                        (dev, source),
-                    )
+            if preserve:
+                placeholders = ",".join("?" for _ in preserve)
+                conn.execute(
+                    f"DELETE FROM final_hits_daily WHERE {where} AND hostname NOT IN ({placeholders})",
+                    (*base_params, *preserve),
+                )
             else:
-                if preserve:
-                    placeholders = ",".join("?" for _ in preserve)
-                    conn.execute(
-                        f"DELETE FROM final_hits_daily WHERE date = ? AND device_key = ? AND source = ? "
-                        f"AND hostname NOT IN ({placeholders})",
-                        (day, dev, source, *preserve),
-                    )
-                else:
-                    conn.execute(
-                        "DELETE FROM final_hits_daily WHERE date = ? AND device_key = ? AND source = ?",
-                        (day, dev, source),
-                    )
+                conn.execute(f"DELETE FROM final_hits_daily WHERE {where}", base_params)
             return self._upsert_final_hits_conn(conn, items, mode="replace")
 
     def clear_snapshot_hits_for_day(
-        self,
-        day: str,
-        source: str,
-        *,
-        device_key: str = DEFAULT_DEVICE_KEY,
+        self, day: str, source: str, *, device_key: str = DEFAULT_DEVICE_KEY
     ) -> None:
         """Remove stale rows for one device's snapshot source on a given day."""
         with self._connect() as conn:
@@ -592,50 +570,25 @@ class SurgeLensDB:
         end_date: str | None = None,
         device_key: str | None = None,
     ) -> list[DomainObservation]:
-        """Aggregate `final_hits_daily` into DomainObservations without double counting.
-
-        Guarantees:
-        1. Within the same `(device_key, date)`, takes max across `snapshot:today` vs `watch`.
-        2. For cumulative monthly snapshots (`snapshot:this-month*`, `snapshot:last-month*`),
-           takes ONLY the latest snapshot date per `(device_key, month)` — never sums across days!
-        3. When a month has both daily rows and a monthly cumulative snapshot for the same device,
-           takes `max(sum_of_daily_in_month, latest_monthly_snapshot)` so today+month never double-count.
-        4. A finished month's total counts only when the window covers that whole month.
-        5. Distinct devices (`device_key`) sum cleanly without colliding.
-        """
-        end = date.fromisoformat(end_date) if end_date else date.today()
-        start = (end - timedelta(days=max(1, days) - 1)).isoformat()
-        end_iso = end.isoformat()
+        """Aggregate `final_hits_daily` into DomainObservations without double counting."""
+        start, end_iso = _date_window(days, end_date)
+        dev_sql, dev_params = _device_clause(device_key)
 
         with self._connect() as conn:
-            if device_key:
-                rows = conn.execute(
-                    """
-                    SELECT date, device_key, hostname, policy, process, source, rule_text,
-                           request_count, up_bytes, down_bytes, fail_count
-                    FROM final_hits_daily
-                    WHERE date >= ? AND date <= ? AND device_key = ?
-                    """,
-                    (start, end_iso, device_key),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT date, device_key, hostname, policy, process, source, rule_text,
-                           request_count, up_bytes, down_bytes, fail_count
-                    FROM final_hits_daily
-                    WHERE date >= ? AND date <= ?
-                    """,
-                    (start, end_iso),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT date, device_key, hostname, policy, process, source, rule_text,
+                       request_count, up_bytes, down_bytes, fail_count
+                FROM final_hits_daily
+                WHERE date >= ? AND date <= ?{dev_sql}
+                """,
+                (start, end_iso, *dev_params),
+            ).fetchall()
 
-        # Structure:
-        #   daily_buckets[host][dev][month][day][src] = {"req", "up", "down", "fail", "procs": {...}}
-        #   monthly_buckets[host][dev][month][day][src] = {"req", "up", "down", "fail", "procs": {...}}
-        daily_buckets: dict[str, dict[str, dict[str, dict[str, dict[str, dict[str, object]]]]]] = {}
-        monthly_buckets: dict[str, dict[str, dict[str, dict[str, dict[str, dict[str, object]]]]]] = {}
-        host_policy: dict[str, str] = {}
-        host_rule: dict[str, str] = {}
+        # Partition rows by host -> device -> month -> day -> source into typed buckets
+        daily_map: dict[str, dict[str, dict[str, dict[str, dict[str, _TrafficBucket]]]]] = {}
+        monthly_map: dict[str, dict[str, dict[str, dict[str, dict[str, _TrafficBucket]]]]] = {}
+        host_meta: dict[str, tuple[str, str]] = {}
         all_hosts: set[str] = set()
 
         for r in rows:
@@ -643,116 +596,61 @@ class SurgeLensDB:
             dev = str(r["device_key"] or DEFAULT_DEVICE_KEY)
             day = str(r["date"])
             src = str(r["source"])
-            proc = str(r["process"] or "").strip()
-            reqs = int(r["request_count"])
-            up = int(r["up_bytes"])
-            down = int(r["down_bytes"])
-            fails = int(r["fail_count"])
-
             month = _month_bucket_for_row(day, src)
             is_monthly = _is_monthly_cumulative_source(src)
-            # A month total cannot be split by day. Once the month is over, count it only when the
-            # window covers all of it; otherwise older traffic would leak into a "recent N days" report.
-            if is_monthly and month != end_iso[:7] and f"{month}-01" < start:
+            if is_monthly and not _monthly_snapshot_covered(src, month, start, end_iso):
                 continue
 
             all_hosts.add(host)
-            if r["policy"] and host not in host_policy:
-                host_policy[host] = str(r["policy"])
-            if r["rule_text"] and host not in host_rule:
-                host_rule[host] = str(r["rule_text"])
+            if host not in host_meta:
+                host_meta[host] = (str(r["policy"] or ""), str(r["rule_text"] or "FINAL"))
 
-            target_root = monthly_buckets if is_monthly else daily_buckets
-            bucket = (
-                target_root.setdefault(host, {})
+            target = monthly_map if is_monthly else daily_map
+            src_buckets = (
+                target.setdefault(host, {})
                 .setdefault(dev, {})
                 .setdefault(month, {})
                 .setdefault(day, {})
-                .setdefault(src, {"req": 0, "up": 0, "down": 0, "fail": 0, "procs": {}})
             )
-            bucket["req"] = int(bucket["req"]) + reqs
-            bucket["up"] = int(bucket["up"]) + up
-            bucket["down"] = int(bucket["down"]) + down
-            bucket["fail"] = int(bucket["fail"]) + fails
-            if proc and proc != "-" and proc.upper() != "UNKNOWN":
-                pmap: dict[str, int] = bucket["procs"]  # type: ignore[assignment]
-                pmap[proc] = pmap.get(proc, 0) + max(1, reqs)
+            bucket = src_buckets.setdefault(src, _TrafficBucket())
+            bucket.add(
+                int(r["request_count"]),
+                int(r["up_bytes"]),
+                int(r["down_bytes"]),
+                int(r["fail_count"]),
+                str(r["process"] or "").strip(),
+            )
 
         observations: list[DomainObservation] = []
         for host in all_hosts:
-            total_req = 0
-            total_up = 0
-            total_down = 0
-            total_fail = 0
-            merged_procs: dict[str, int] = {}
-
-            devs = set(daily_buckets.get(host, {}).keys()) | set(monthly_buckets.get(host, {}).keys())
+            total = _TrafficBucket()
+            devs = set(daily_map.get(host, {})) | set(monthly_map.get(host, {}))
             for dev in devs:
-                dev_daily = daily_buckets.get(host, {}).get(dev, {})
-                dev_monthly = monthly_buckets.get(host, {}).get(dev, {})
-                months = set(dev_daily.keys()) | set(dev_monthly.keys())
+                dev_daily = daily_map.get(host, {}).get(dev, {})
+                dev_monthly = monthly_map.get(host, {}).get(dev, {})
+                for month in set(dev_daily) | set(dev_monthly):
+                    merged = _merge_device_month_traffic(
+                        dev_daily.get(month, {}),
+                        dev_monthly.get(month, {}),
+                    )
+                    total.req += merged.req
+                    total.up += merged.up
+                    total.down += merged.down
+                    total.fail += merged.fail
+                    for proc, cnt in merged.procs.items():
+                        total.procs[proc] = total.procs.get(proc, 0) + cnt
 
-                for month in months:
-                    # 1. Sum deduplicated daily totals within this (device, month)
-                    d_req = d_up = d_down = d_fail = 0
-                    d_procs: dict[str, int] = {}
-                    for _day, src_map in dev_daily.get(month, {}).items():
-                        # Pick winning source per day (largest req, then bytes)
-                        best_day = max(
-                            src_map.values(),
-                            key=lambda v: (int(v["req"]), int(v["up"]) + int(v["down"])),
-                        )
-                        d_req += max(int(v["req"]) for v in src_map.values())
-                        d_up += max(int(v["up"]) for v in src_map.values())
-                        d_down += max(int(v["down"]) for v in src_map.values())
-                        d_fail += max(int(v["fail"]) for v in src_map.values())
-                        for p, c in best_day["procs"].items():  # type: ignore[union-attr]
-                            d_procs[p] = d_procs.get(p, 0) + int(c)
-
-                    # 2. Pick ONLY the latest monthly cumulative snapshot for this (device, month)
-                    m_req = m_up = m_down = m_fail = 0
-                    m_procs: dict[str, int] = {}
-                    month_days = dev_monthly.get(month, {})
-                    if month_days:
-                        latest_day = max(month_days.keys())
-                        src_map = month_days[latest_day]
-                        best_m = max(
-                            src_map.values(),
-                            key=lambda v: (int(v["req"]), int(v["up"]) + int(v["down"])),
-                        )
-                        m_req = int(best_m["req"])
-                        m_up = int(best_m["up"])
-                        m_down = int(best_m["down"])
-                        m_fail = int(best_m["fail"])
-                        m_procs = dict(best_m["procs"])  # type: ignore[arg-type]
-
-                    # 3. Combine daily vs monthly cumulative without double-counting
-                    if m_req > d_req or (m_req == d_req and (m_up + m_down) > (d_up + d_down)):
-                        total_req += m_req
-                        total_up += max(m_up, d_up)
-                        total_down += max(m_down, d_down)
-                        total_fail += max(m_fail, d_fail)
-                        chosen_procs = m_procs or d_procs
-                    else:
-                        total_req += d_req
-                        total_up += max(d_up, m_up)
-                        total_down += max(d_down, m_down)
-                        total_fail += max(d_fail, m_fail)
-                        chosen_procs = d_procs or m_procs
-
-                    for p, c in chosen_procs.items():
-                        merged_procs[p] = merged_procs.get(p, 0) + c
-
+            policy, rule_text = host_meta.get(host, ("", "FINAL"))
             observations.append(
                 DomainObservation(
                     hostname=host,
-                    request_count=total_req,
-                    up_bytes=total_up,
-                    down_bytes=total_down,
-                    fail_count=total_fail,
-                    process_counts=merged_procs,
-                    policy=host_policy.get(host, ""),
-                    rule_text=host_rule.get(host, "FINAL"),
+                    request_count=total.req,
+                    up_bytes=total.up,
+                    down_bytes=total.down,
+                    fail_count=total.fail,
+                    process_counts=total.procs,
+                    policy=policy,
+                    rule_text=rule_text,
                 )
             )
 
@@ -770,8 +668,7 @@ class SurgeLensDB:
         device_key: str = DEFAULT_DEVICE_KEY,
     ) -> int:
         """Persist current active profile rule inventory scoped by `(device_key, profile_name)`."""
-        if not profile_name:
-            profile_name = "default"
+        profile = profile_name or "default"
         dev = device_key or DEFAULT_DEVICE_KEY
         now = _now_iso()
         seen: set[str] = set()
@@ -781,12 +678,12 @@ class SurgeLensDB:
             if not key or key in seen:
                 continue
             seen.add(key)
-            rows.append((dev, profile_name, key, line, idx, now))
+            rows.append((dev, profile, key, line, idx, now))
 
         with self._connect() as conn:
             conn.execute(
                 "DELETE FROM profile_rules WHERE device_key = ? AND profile_name = ?",
-                (dev, profile_name),
+                (dev, profile),
             )
             conn.executemany(
                 """
@@ -808,10 +705,7 @@ class SurgeLensDB:
         source_file: str = "",
         sample_date: str | None = None,
     ) -> dict[str, int]:
-        """Compute per-device, cross-restart monotonic deltas and accumulate into `rule_usage_daily`.
-
-        Isolated per `device_key` so alternating Mac & Surge iOS samples never trigger false restarts.
-        """
+        """Compute per-device, cross-restart monotonic deltas and accumulate into `rule_usage_daily`."""
         day = sample_date or today_str()
         dev = device_key or DEFAULT_DEVICE_KEY
         now = _now_iso()
@@ -820,10 +714,9 @@ class SurgeLensDB:
         raw_text_by_key: dict[str, str] = {}
         for raw_key, count in raw_usage.items():
             key = canonical_rule_key(raw_key)
-            if not key:
-                continue
-            normalized_usage[key] = normalized_usage.get(key, 0) + max(0, int(count))
-            raw_text_by_key[key] = raw_key
+            if key:
+                normalized_usage[key] = normalized_usage.get(key, 0) + max(0, int(count))
+                raw_text_by_key[key] = raw_key
 
         deltas: dict[str, int] = {}
         with self._connect() as conn:
@@ -834,32 +727,16 @@ class SurgeLensDB:
                     float(r["engine_uptime"]),
                 )
                 for r in conn.execute(
-                    """
-                    SELECT rule_key, last_counter, engine_start_time, engine_uptime
-                    FROM rule_usage_state
-                    WHERE device_key = ?
-                    """,
+                    "SELECT rule_key, last_counter, engine_start_time, engine_uptime "
+                    "FROM rule_usage_state WHERE device_key = ?",
                     (dev,),
                 ).fetchall()
             }
 
             for key, current in normalized_usage.items():
-                prev = prev_rows.get(key)
-                if prev is None:
-                    delta = current
-                else:
-                    last_counter, prev_start, prev_uptime = prev
-                    restarted = False
-                    if engine_start_time > 0 and prev_start > 0 and abs(engine_start_time - prev_start) > 2.0:
-                        restarted = True
-                    elif engine_uptime > 0 and prev_uptime > 0 and engine_uptime + 2.0 < prev_uptime:
-                        restarted = True
-
-                    if restarted or current < last_counter:
-                        delta = current
-                    else:
-                        delta = current - last_counter
-
+                delta = _compute_monotonic_delta(
+                    current, prev_rows.get(key), engine_start_time, engine_uptime
+                )
                 conn.execute(
                     """
                     INSERT INTO rule_usage_state (
@@ -874,11 +751,10 @@ class SurgeLensDB:
                     """,
                     (dev, key, current, engine_start_time, engine_uptime, now),
                 )
-
                 if delta > 0:
                     deltas[key] = delta
                     display_text = (
-                        profile_rules.get(key)
+                        profile_rules[key]
                         if profile_rules and key in profile_rules
                         else raw_text_by_key.get(key, key)
                     )
@@ -902,138 +778,115 @@ class SurgeLensDB:
         device_key: str | None = None,
         end_date: str | None = None,
     ) -> tuple[list[RuleUsageSummary], list[RuleUsageSummary]]:
-        """Return (top_hit_rules, zero_hit_zombie_rules) over the last `days`."""
-        end = date.fromisoformat(end_date) if end_date else date.today()
-        start = (end - timedelta(days=max(1, days) - 1)).isoformat()
-        end_iso = end.isoformat()
+        """Return `(top_hit_rules, zero_hit_zombie_rules)` over the last `days`."""
+        start, end_iso = _date_window(days, end_date)
+        dev_sql, dev_params = _device_clause(device_key)
 
         with self._connect() as conn:
-            if device_key:
-                usage_rows = conn.execute(
-                    """
-                    SELECT rule_key, MAX(rule_text) AS rule_text, MAX(source_file) AS source_file,
-                           SUM(hit_delta) AS total_hits
-                    FROM rule_usage_daily
-                    WHERE date >= ? AND date <= ? AND device_key = ?
-                    GROUP BY rule_key
-                    ORDER BY total_hits DESC
-                    """,
-                    (start, end_iso, device_key),
-                ).fetchall()
-            else:
-                usage_rows = conn.execute(
-                    """
-                    SELECT rule_key, MAX(rule_text) AS rule_text, MAX(source_file) AS source_file,
-                           SUM(hit_delta) AS total_hits
-                    FROM rule_usage_daily
-                    WHERE date >= ? AND date <= ?
-                    GROUP BY rule_key
-                    ORDER BY total_hits DESC
-                    """,
-                    (start, end_iso),
-                ).fetchall()
+            usage_rows = conn.execute(
+                f"""
+                SELECT rule_key, MAX(rule_text) AS rule_text, MAX(source_file) AS source_file,
+                       SUM(hit_delta) AS total_hits
+                FROM rule_usage_daily
+                WHERE date >= ? AND date <= ?{dev_sql}
+                GROUP BY rule_key
+                ORDER BY total_hits DESC
+                """,
+                (start, end_iso, *dev_params),
+            ).fetchall()
 
             inv_device = device_key or ""
             inv_profile = profile_name or ""
             if not inv_profile or not inv_device:
-                if device_key:
-                    latest = conn.execute(
-                        """
-                        SELECT device_key, profile_name FROM profile_rules
-                        WHERE device_key = ?
-                        ORDER BY last_seen_at DESC LIMIT 1
-                        """,
-                        (device_key,),
-                    ).fetchone()
-                else:
-                    latest = conn.execute(
-                        "SELECT device_key, profile_name FROM profile_rules ORDER BY last_seen_at DESC LIMIT 1"
-                    ).fetchone()
+                where = "WHERE device_key = ?" if device_key else ""
+                latest = conn.execute(
+                    f"SELECT device_key, profile_name FROM profile_rules {where} ORDER BY last_seen_at DESC LIMIT 1",
+                    dev_params,
+                ).fetchone()
                 if latest:
                     inv_device = inv_device or str(latest["device_key"])
                     inv_profile = inv_profile or str(latest["profile_name"])
 
             inv_rows = (
                 conn.execute(
-                    """
-                    SELECT rule_key, rule_text, line_order
-                    FROM profile_rules
-                    WHERE device_key = ? AND profile_name = ?
-                    ORDER BY line_order ASC
-                    """,
+                    "SELECT rule_key, rule_text, line_order FROM profile_rules "
+                    "WHERE device_key = ? AND profile_name = ? ORDER BY line_order ASC",
                     (inv_device, inv_profile),
                 ).fetchall()
                 if (inv_device and inv_profile)
                 else []
             )
 
-        hits_by_key: dict[str, RuleUsageSummary] = {}
-        for r in usage_rows:
-            key = str(r["rule_key"])
-            hits_by_key[key] = RuleUsageSummary(
-                rule_key=key,
+        hits_by_key = {
+            str(r["rule_key"]): RuleUsageSummary(
+                rule_key=str(r["rule_key"]),
                 rule_text=str(r["rule_text"]),
                 source_file=str(r["source_file"] or ""),
                 total_hits=int(r["total_hits"] or 0),
             )
-
+            for r in usage_rows
+        }
         top_rules = sorted(hits_by_key.values(), key=lambda x: x.total_hits, reverse=True)
-
-        zombies: list[RuleUsageSummary] = []
-        for r in inv_rows:
-            key = str(r["rule_key"])
-            if key == "FINAL":
-                continue
-            hit = hits_by_key.get(key)
-            if hit is None or hit.total_hits == 0:
-                zombies.append(
-                    RuleUsageSummary(
-                        rule_key=key,
-                        rule_text=str(r["rule_text"]),
-                        source_file=inv_profile,
-                        total_hits=0,
-                    )
-                )
+        zombies = [
+            RuleUsageSummary(
+                rule_key=str(r["rule_key"]),
+                rule_text=str(r["rule_text"]),
+                source_file=inv_profile,
+                total_hits=0,
+            )
+            for r in inv_rows
+            if str(r["rule_key"]) != "FINAL"
+            and (str(r["rule_key"]) not in hits_by_key or hits_by_key[str(r["rule_key"])].total_hits == 0)
+        ]
         return top_rules, zombies
+
+    def count_rule_sample_days(
+        self, *, days: int = 14, device_key: str | None = None, end_date: str | None = None
+    ) -> int:
+        """Count days in the window with recorded rule hits for the inspected device."""
+        start, end_iso = _date_window(days, end_date)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT date) FROM rule_usage_daily
+                WHERE date >= ? AND date <= ? AND device_key = COALESCE(
+                    ?, (SELECT device_key FROM profile_rules ORDER BY last_seen_at DESC LIMIT 1)
+                )
+                """,
+                (start, end_iso, device_key or None),
+            ).fetchone()
+        return int(row[0])
 
     # ------------------------------------------------------------------
     # Anomalies (unexpected failures/timeouts excluding intentional REJECT)
     # ------------------------------------------------------------------
     def upsert_anomalies(self, rows: Iterable[AnomalyRow], *, mode: str = "increment") -> int:
-        now = _now_iso()
         items = list(rows)
         if not items:
             return 0
-
+        now = _now_iso()
         if mode == "replace":
-            sql = """
-                INSERT INTO anomaly_hits_daily (
-                    date, device_key, hostname, process, policy, rule_text,
-                    fail_count, request_count, last_remark, last_seen
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(date, device_key, hostname, process, policy) DO UPDATE SET
-                    rule_text = excluded.rule_text,
-                    fail_count = MAX(anomaly_hits_daily.fail_count, excluded.fail_count),
-                    request_count = MAX(anomaly_hits_daily.request_count, excluded.request_count),
-                    last_remark = CASE WHEN excluded.last_remark != '' THEN excluded.last_remark ELSE anomaly_hits_daily.last_remark END,
-                    last_seen = excluded.last_seen
-            """
+            count_expr = (
+                "fail_count = MAX(anomaly_hits_daily.fail_count, excluded.fail_count), "
+                "request_count = MAX(anomaly_hits_daily.request_count, excluded.request_count)"
+            )
         else:
-            sql = """
-                INSERT INTO anomaly_hits_daily (
-                    date, device_key, hostname, process, policy, rule_text,
-                    fail_count, request_count, last_remark, last_seen
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(date, device_key, hostname, process, policy) DO UPDATE SET
-                    rule_text = excluded.rule_text,
-                    fail_count = anomaly_hits_daily.fail_count + excluded.fail_count,
-                    request_count = anomaly_hits_daily.request_count + excluded.request_count,
-                    last_remark = CASE WHEN excluded.last_remark != '' THEN excluded.last_remark ELSE anomaly_hits_daily.last_remark END,
-                    last_seen = excluded.last_seen
-            """
-
+            count_expr = (
+                "fail_count = anomaly_hits_daily.fail_count + excluded.fail_count, "
+                "request_count = anomaly_hits_daily.request_count + excluded.request_count"
+            )
+        sql = f"""
+            INSERT INTO anomaly_hits_daily (
+                date, device_key, hostname, process, policy, rule_text,
+                fail_count, request_count, last_remark, last_seen
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date, device_key, hostname, process, policy) DO UPDATE SET
+                rule_text = excluded.rule_text,
+                {count_expr},
+                last_remark = CASE WHEN excluded.last_remark != '' THEN excluded.last_remark ELSE anomaly_hits_daily.last_remark END,
+                last_seen = excluded.last_seen
+        """
         params = [
             (
                 r.date,
@@ -1061,41 +914,24 @@ class SurgeLensDB:
         device_key: str | None = None,
         end_date: str | None = None,
     ) -> list[AnomalyRow]:
-        end = date.fromisoformat(end_date) if end_date else date.today()
-        start = (end - timedelta(days=max(1, days) - 1)).isoformat()
-        end_iso = end.isoformat()
+        start, end_iso = _date_window(days, end_date)
+        dev_sql, dev_params = _device_clause(device_key)
 
         with self._connect() as conn:
-            if device_key:
-                rows = conn.execute(
-                    """
-                    SELECT hostname, process, policy, MAX(rule_text) AS rule_text,
-                           SUM(fail_count) AS fail_count, SUM(request_count) AS request_count,
-                           MAX(last_remark) AS last_remark, MAX(last_seen) AS last_seen
-                    FROM anomaly_hits_daily
-                    WHERE date >= ? AND date <= ? AND device_key = ?
-                    GROUP BY hostname, process, policy
-                    HAVING SUM(fail_count) > 0
-                    ORDER BY fail_count DESC, request_count DESC
-                    LIMIT ?
-                    """,
-                    (start, end_iso, device_key, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT hostname, process, policy, MAX(rule_text) AS rule_text,
-                           SUM(fail_count) AS fail_count, SUM(request_count) AS request_count,
-                           MAX(last_remark) AS last_remark, MAX(last_seen) AS last_seen
-                    FROM anomaly_hits_daily
-                    WHERE date >= ? AND date <= ?
-                    GROUP BY hostname, process, policy
-                    HAVING SUM(fail_count) > 0
-                    ORDER BY fail_count DESC, request_count DESC
-                    LIMIT ?
-                    """,
-                    (start, end_iso, limit),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT hostname, process, policy, MAX(rule_text) AS rule_text,
+                       SUM(fail_count) AS fail_count, SUM(request_count) AS request_count,
+                       MAX(last_remark) AS last_remark, MAX(last_seen) AS last_seen
+                FROM anomaly_hits_daily
+                WHERE date >= ? AND date <= ?{dev_sql}
+                GROUP BY hostname, process, policy
+                HAVING SUM(fail_count) > 0
+                ORDER BY fail_count DESC, request_count DESC
+                LIMIT ?
+                """,
+                (start, end_iso, *dev_params, limit),
+            ).fetchall()
 
         return [
             AnomalyRow(
@@ -1116,9 +952,13 @@ class SurgeLensDB:
     # ------------------------------------------------------------------
     # Manual user domain decisions (`surgelens mark`)
     # ------------------------------------------------------------------
-    def set_decision(self, domain: str, action: UserDecisionAction, note: str = "") -> UserDecision:
+    @staticmethod
+    def _decision_key(domain: str) -> str:
         norm = normalize_host(domain)
-        key = norm.normalized if norm.is_valid else domain.strip().lower().rstrip(".")
+        return norm.normalized if norm.is_valid else domain.strip().lower().rstrip(".")
+
+    def set_decision(self, domain: str, action: UserDecisionAction, note: str = "") -> UserDecision:
+        key = self._decision_key(domain)
         now = _now_iso()
         with self._connect() as conn:
             conn.execute(
@@ -1135,8 +975,7 @@ class SurgeLensDB:
         return UserDecision(domain=key, action=action, note=note, updated_at=now)
 
     def remove_decision(self, domain: str) -> bool:
-        norm = normalize_host(domain)
-        key = norm.normalized if norm.is_valid else domain.strip().lower().rstrip(".")
+        key = self._decision_key(domain)
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM domain_decisions WHERE domain = ?", (key,))
             return cur.rowcount > 0
@@ -1160,3 +999,20 @@ class SurgeLensDB:
                 updated_at=str(r["updated_at"] or ""),
             )
         return out
+
+
+def _compute_monotonic_delta(
+    current: int,
+    previous: tuple[int, float, float] | None,
+    engine_start_time: float,
+    engine_uptime: float,
+) -> int:
+    """Compute restart-safe hit delta between previous state and current Surge counter."""
+    if previous is None:
+        return current
+    last_counter, prev_start, prev_uptime = previous
+    restarted = (
+        (engine_start_time > 0 and prev_start > 0 and abs(engine_start_time - prev_start) > 2.0)
+        or (engine_uptime > 0 and prev_uptime > 0 and engine_uptime + 2.0 < prev_uptime)
+    )
+    return current if (restarted or current < last_counter) else (current - last_counter)

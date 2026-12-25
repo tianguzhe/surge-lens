@@ -460,6 +460,36 @@ def is_shared_multi_tenant_domain(domain: str) -> str | None:
     return match_suffix_set(domain, SHARED_MULTI_TENANT_SUFFIXES)
 
 
+def prune_redundant_domains(
+    suffixes: set[str] | frozenset[str],
+    exacts: set[str] | frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str], int]:
+    """Prune subdomains already covered by a shorter parent suffix.
+
+    Returns `(sorted_suffixes, sorted_exacts, pruned_count)`.
+    """
+    pruned = 0
+    kept_suffixes: list[str] = []
+    for domain in sorted(suffixes, key=lambda d: (d.count("."), d)):
+        parts = domain.split(".")
+        if any(".".join(parts[idx:]) in suffixes for idx in range(1, len(parts) - 1)):
+            pruned += 1
+        else:
+            kept_suffixes.append(domain)
+
+    kept_suffix_set = set(kept_suffixes)
+    kept_exacts: list[str] = []
+    for domain in sorted(exacts):
+        if any(s in kept_suffix_set for s in iter_domain_suffixes(domain, include_tld=False)):
+            pruned += 1
+        else:
+            kept_exacts.append(domain)
+
+    kept_suffixes.sort()
+    kept_exacts.sort()
+    return kept_suffixes, kept_exacts, pruned
+
+
 def normalize_process_name(process: str) -> str:
     """Normalize macOS/Surge process names for reliable process affinity matching.
 
