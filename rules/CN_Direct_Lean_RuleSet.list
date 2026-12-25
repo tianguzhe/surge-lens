@@ -1,6 +1,6 @@
 # SurgeLens Auto-Built China Mainland RULE-SET (lean)
-# Total: 885 (849 suffixes, 36 exact)
-# Pruned redundant: 6 | Stripped grey-zone/overseas: 27
+# Total: 884 (848 suffixes, 36 exact)
+# Pruned redundant: 6 | Stripped grey-zone/overseas: 28
 
 DOMAIN-SUFFIX,10010.com
 DOMAIN-SUFFIX,10086.cn
@@ -671,7 +671,6 @@ DOMAIN-SUFFIX,shyhhema.com
 DOMAIN-SUFFIX,sifou.com
 DOMAIN-SUFFIX,sina.cn
 DOMAIN-SUFFIX,sina.com
-DOMAIN-SUFFIX,sinaapp.com
 DOMAIN-SUFFIX,sinaedge.com
 DOMAIN-SUFFIX,sinaimg.cn
 DOMAIN-SUFFIX,sinaimg.com

@@ -26,7 +26,8 @@
 | `surge-cli --raw rule match <host> 443` | 纯离线模拟规则匹配，识别该域名是否落入 `FINAL`；流量统计不含端口，已知时间服务器改用 123 端口模拟 | 否 |
 | `surge-cli --raw dump rule-usage` | 获取各条规则的命中计数（只累计到 Surge 上次收集为止，会定期清空） | 否 |
 | `surge-cli --raw benchmark rule-matching` | 测试当前完整规则集的最坏路径匹配平均耗时（纳秒） | 否 |
-| `surge-cli --raw watch request` | 可选实时流式订阅，获取完整 `hostname`、`rule`、`policy`、`process`、状态与流量 | 否 |
+| `surge-cli --raw watch request` | 订阅新建请求，6.13.1 的创建事件通常尚无匹配规则 | 否 |
+| `surge-cli --raw dump request` | 批量回查活跃和最近请求，补齐已订阅请求的实际规则、策略、状态与流量 | 否 |
 | `surge-cli --raw dump profile` / `status` | 获取当前生效配置名、规则清单与引擎运行时间（用于检测引擎重启） | 否 |
 | `surge-cli --raw dns lookup` + `geoip` | **仅在用户显式指定 `--probe-cn` 时**对少量人工待核验候选执行 | 仅手动按需 |
 
@@ -73,20 +74,36 @@ SurgeLens/
 └── reports/                # 可选导出的 Markdown / HTML 报告
 ```
 
+### 规则安全与更新
+
+- 分类器和构建器共用随包分发的 [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat)，包含 ICANN 与 PRIVATE 段。版本、来源和 MPL 2.0 许可说明见 `src/surgelens/cn_detector/public_suffix_list.dat` 文件头。更新此文件后需运行测试并重建规则。日常审计只读本地副本。
+- Lean 和 Full 保留国内直连后缀 `com.cn`、`gov.cn`、`edu.cn`、`net.cn`、`org.cn`、`ac.cn`。该例外仅适用于规则集，仍尊重 `custom_exclude.txt`。其他公共后缀（如 `in.th`）及共享云平台根域不会整段直连。构建时被安全检查拒绝的自定义直连条目会显示警告，不计入新增数量。
+- L1 和审计报告仍按注册域限制建议范围。仅有进程、地理位置等线索的主机按精确域名提供待复核建议。
+- `rules/sources.json` 的 `format` 可选 `domain-set` 或 `auto`。Surge DOMAIN-SET 的裸主机表示精确匹配，前导点表示后缀。普通个人名单的裸域名仍表示后缀。对于常见的 `_Domain.list` 和 `_DomainSet.list` 文件名，未指定格式时按 DOMAIN-SET 读取。
+- `build-rules` 在任一来源下载失败或低于该来源的 `min_entries` 时中止。默认 `update-db` 的两个公开源各需至少 90,000 条可解析记录，过滤后的结果也需至少 90,000 条。自定义源只要求非空。写入使用同目录临时文件和原子替换，失败保留旧库。
+- 主动核验只读所选后端的域名缓存。`--no-probe-cache` 禁止读取和写入探测缓存。缺失部分公网 IP 的归属时不会给出全部国内或全部海外的结论。
+
 ### SQLite 表结构（按天聚合，避免体积膨胀）
 1. **`runs`**：记录每次 `snapshot` / `watch` 会话元数据（时间、模式、profile 名、engine uptime、`benchmark_ns`）。
 2. **`final_hits_daily`**：
    - 主键：`(date, device_key, hostname, policy, process, source)`
    - 字段：`root_domain`、`rule_text`、`request_count`、`up_bytes`、`down_bytes`、`fail_count`、`first_seen`、`last_seen`
    - 写入策略：`watch` 模式下在内存聚合，每 30 秒批量 `UPSERT` 一次，单月库体积控制在数 MB 内。
+   - 监听期间通常每 2 秒回查一次待补齐的请求，每新增 64 条可提前回查，退出前再查。只匹配本次监听看到的引擎标识、请求 ID、开始时间和主机。已计入 FINAL 的请求只累加后续新增的字节和失败状态。近期缓冲区有限，突发流量、缺少 ID 或查询失败可能漏记。命令结束时 `unresolved` 表示未取得规则的请求数，`lookup_errors` 表示回查失败次数。
 3. **`rule_usage_state` & `rule_usage_daily`**：
+   - v3 按设备、配置和规则分别保存计数器，首次打开旧库时在事务内迁移。无法确定配置的旧记录只参与汇总。历史记录缺少逐规则采样证据时，等待新样本积累后再列出零命中规则。
    - Surge 的 `dump rule-usage` 在引擎重启或应用定期清空后会归零；
    - 存储上一次读取的 `(rule_key, last_counter, engine_uptime)`，按单调递增差值累计写入 `rule_usage_daily(date, rule_text, source_file, hit_delta)`：
      - 若 `current >= last`：`delta = current - last`
      - 若 `current < last`（发生重启/清零）：`delta = current`
-   - 两次采样之间被 Surge 清空的命中无法补回，因此窗口内有命中记录的天数不足 7 天时，报告不列 0 命中规则。
+   - 切换配置后，同一规则可能沿用设备计数，也可能恢复该配置自己的计数。未检测到引擎重启时，按这两种基线分别计算，采用较小的增量并归到当前配置。此保守估算可避免重复计算延续的计数器。若两个配置的计数完全独立且新读数已超过前一配置，可能低估。已检测到重启时使用新计数。
+   - 两次采样之间被 Surge 清空的命中无法补回。仅当规则在同一设备和配置下有至少 7 天采样记录时，报告才会列出该零命中规则。
 4. **`domain_decisions`**：
    - 记录用户人工标记过的域名状态：`ignore` / `keep_proxy` / `added_direct` + 备注与时间，后续报告自动过滤，避免反复刷屏；`keep_proxy` 域名仍参与冲突检测，建议规则不会用上级后缀覆盖它。
+5. **`anomaly_events` 和 `anomaly_hits_daily`** 按请求日期、设备、引擎启动时间和请求 ID 去重，再汇总异常。缺少稳定 ID 时，最近请求缓冲区只能提供估计值。`watch` 退出时会等待正在写入的批次，写入失败时最多再尝试两次，仍未保存则以非零状态退出。
+6. **`collection_times`** 保存每台设备相应周期的最近采集时间。并发快照以采集顺序为准，迟到的旧快照不能覆盖新数据，即使新结果为空。规则清单与计数器在同一事务中更新。
+
+建表与旧库迁移集中在 `schema.py`，采集和监听在 `pipeline.py`，报告生成在 `reporting.py`。原有的 `surgelens.pipeline.generate_report` 等导入方式仍然可用。导出报告会检查输入与输出是否重名。指定 `--html --out reports/latest.html` 时，同目录还会生成 `latest.md`。
 
 ---
 
@@ -115,7 +132,7 @@ uv run surgelens classify <domain>...
 uv run surgelens build-rules
 ```
 
-月累计数据无法按天拆分，只有 `report --days` 覆盖到当月 1 日时才会计入。
+月累计数据无法按天拆分，只有 `report --days` 覆盖到当月 1 日时才会计入。快照截止日之前及当日去重，之后的日数据另行累加。
 
 ### 报告输出内容（3 张核心表 + 建议片段）
 1. **漏网国内站候选榜（`FINAL` 命中）**：按请求数/流量排序，显示根域、子域数、请求数、流量、常见进程、分级标签（`CONFIRMED_CN` / `LIKELY_CN` / `GREY_ZONE`）及原因。低于 `--min-hits` 的国内域名单独列出，其他低频域名不显示。

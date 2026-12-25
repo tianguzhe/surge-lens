@@ -10,7 +10,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from surgelens.cn_detector.aggregator import aggregate_recommendations, render_surge_rules
+from surgelens.cn_detector.aggregator import (
+    aggregate_recommendations,
+    render_surge_rules,
+)
 from surgelens.cn_detector.classifier import CNClassifier
 from surgelens.cn_detector.domain_db import DomainDatabase
 from surgelens.cn_detector.models import (
@@ -18,9 +21,13 @@ from surgelens.cn_detector.models import (
     DomainObservation,
     IPGeoInfo,
     ProbeResult,
-    RuleSuggestionKind,
 )
-from surgelens.cn_detector.prober import DohProber, HybridProber, ProbeCache, SurgeCliProber
+from surgelens.cn_detector.prober import (
+    DohProber,
+    HybridProber,
+    ProbeCache,
+    SurgeCliProber,
+)
 from surgelens.pipeline import run_snapshot, run_watch
 from surgelens.storage import FinalHitRow, SurgeLensDB
 from surgelens.surge_cli import RuleMatchResult, SurgeStatus, TrafficStatRecord
@@ -380,7 +387,7 @@ class TestReviewRegressions(unittest.TestCase):
                     + "\n"
                 )
                 # >128KB of stderr output (would deadlock an undrained 64KB pipe)
-                self.stderr = io.StringIO(("warn: noisy line\n" * 9000))
+                self.stderr = io.StringIO("warn: noisy line\n" * 9000)
                 self.stdin = None
 
             def terminate(self) -> None:

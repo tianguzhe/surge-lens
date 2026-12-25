@@ -1,8 +1,6 @@
 """L4 explicit opt-in active probing (DoH CNAME/IP + Surge CLI GeoIP/ASN + SQLite TTL cache).
 
-STRICT GUARDRAIL:
-Nothing in this module is ever invoked automatically. It runs ONLY when the user
-explicitly passes `--probe-cn` / `enable_probe=True`.
+Offline audits can read the cache. Active probing requires an explicit opt-in.
 """
 
 from __future__ import annotations
@@ -10,17 +8,18 @@ from __future__ import annotations
 import ipaddress
 import json
 import sqlite3
-import subprocess
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Protocol
 
 from surgelens.cn_detector.domain_utils import is_special_or_private_ip, normalize_host
 from surgelens.cn_detector.models import IPGeoInfo, ProbeResult
+from surgelens.surge_cli import DEFAULT_SURGE_CLI_PATH, SurgeCommand
 
-DEFAULT_SURGE_CLI_PATH = "/Applications/Surge.app/Contents/Applications/surge-cli"
 DEFAULT_CN_DOH_ENDPOINTS: tuple[str, ...] = (
     "https://dns.alidns.com/resolve",
     "https://doh.pub/resolve",
@@ -56,13 +55,13 @@ class ProbeCache:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        if self.read_only:
-            uri = f"file:{self.db_path.resolve()}?mode=ro"
-            return sqlite3.connect(uri, uri=True)
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        target = self.db_path.resolve().as_uri() + "?mode=ro" if self.read_only else str(self.db_path)
+        with closing(sqlite3.connect(target, uri=self.read_only)) as conn, conn:
+            if not self.read_only:
+                conn.execute("PRAGMA journal_mode=WAL")
+            yield conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -86,6 +85,7 @@ class ProbeCache:
             if pk_cols == ["hostname"]:
                 conn.executescript(
                     """
+                    BEGIN IMMEDIATE;
                     ALTER TABLE probe_cache RENAME TO probe_cache_v1;
                     CREATE TABLE probe_cache (
                         hostname TEXT NOT NULL,
@@ -97,6 +97,7 @@ class ProbeCache:
                     INSERT OR REPLACE INTO probe_cache (hostname, backend, payload_json, probed_at)
                     SELECT hostname, backend, payload_json, probed_at FROM probe_cache_v1;
                     DROP TABLE probe_cache_v1;
+                    COMMIT;
                     """
                 )
 
@@ -146,9 +147,7 @@ class ProbeCache:
                 )
                 for g in data.get("geo_records", [])
             )
-            if require_geo and ips and not any(g.country_code for g in geo_records):
-                return None
-            return ProbeResult(
+            result = ProbeResult(
                 hostname=hostname,
                 backend=str(row_backend),
                 cnames=tuple(str(c) for c in data.get("cnames", [])),
@@ -158,6 +157,9 @@ class ProbeCache:
                 error=str(data.get("error", "")),
                 probed_at=float(probed_at),
             )
+            if result.error or not result.ips or (require_geo and not result.complete_geo):
+                return None
+            return result
         except Exception:  # noqa: BLE001
             return None
 
@@ -194,13 +196,12 @@ class ProbeCache:
         )
 
     def put(self, result: ProbeResult) -> None:
-        if self.read_only or result.error:
+        if self.read_only or result.error or not result.ips:
             # Never write in read-only mode or poison cache with transient errors
             return
         if (
             result.backend in ("hybrid-doh+surge-geoip", "surge-cli")
-            and result.ips
-            and not any(g.country_code for g in result.geo_records)
+            and not result.complete_geo
         ):
             # Never poison geo-capable backend cache when local geoip lookup transiently failed
             return
@@ -251,57 +252,44 @@ def _filter_public_ips(raw_ips: list[str]) -> tuple[str, ...]:
     return tuple(public_ips)
 
 
+def _first_text(data: dict, *keys: str) -> str:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _country_code(data: dict) -> str:
+    # Some versions return a display name as "country" alongside an ISO code.
+    for key in ("countryCode", "country_code", "isoCode", "iso_code", "country", "geoip"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            value = _first_text(value, "isoCode", "iso_code", "code", "countryCode")
+        if isinstance(value, str):
+            code = value.strip().upper()
+            if len(code) == 2 and code.isascii() and code.isalpha():
+                return code
+    return ""
+
+
 def _extract_geo_from_surge_json(ip: str, payload: Any) -> IPGeoInfo:
-    """Parse `surge-cli --raw geoip <ip>` JSON tolerantly across Surge versions."""
-    country = ""
-    asn: int | None = None
-    as_org = ""
+    """Handle both flat and wrapped geoip responses."""
+    if not isinstance(payload, dict):
+        return IPGeoInfo(ip=ip)
+    data = payload
+    for key in ("result", "data"):
+        child = data.get(key)
+        if isinstance(child, dict):
+            data = child
 
-    if isinstance(payload, dict):
-        # Unwrap common top-level envelopes if present
-        data = payload.get("result") if isinstance(payload.get("result"), dict) else payload
-        if isinstance(data.get("data"), dict):
-            data = data["data"]
-
-        # Country code variants
-        for key in ("country", "countryCode", "country_code", "isoCode", "iso_code", "geoip"):
-            val = data.get(key)
-            if isinstance(val, str) and val.strip():
-                country = val.strip().upper()
-                break
-            if isinstance(val, dict):
-                for subk in ("isoCode", "iso_code", "code", "countryCode"):
-                    subv = val.get(subk)
-                    if isinstance(subv, str) and subv.strip():
-                        country = subv.strip().upper()
-                        break
-                if country:
-                    break
-
-        # ASN variants (int, "AS4134", or nested dict {"number": 4134, "organization": "..."})
-        asn_raw = data.get("asn") or data.get("asNumber") or data.get("as_number")
-        if isinstance(asn_raw, dict):
-            num = asn_raw.get("number") or asn_raw.get("asn") or asn_raw.get("autonomousSystemNumber")
-            asn = _parse_asn_int(num)
-            org = (
-                asn_raw.get("organization")
-                or asn_raw.get("org")
-                or asn_raw.get("name")
-                or asn_raw.get("autonomousSystemOrganization")
-            )
-            if isinstance(org, str):
-                as_org = org.strip()
-        else:
-            asn = _parse_asn_int(asn_raw)
-
-        if not as_org:
-            for key in ("asOrg", "as_org", "asnOrg", "asn_org", "organization", "org", "isp"):
-                val = data.get(key)
-                if isinstance(val, str) and val.strip():
-                    as_org = val.strip()
-                    break
-
-    return IPGeoInfo(ip=ip, country_code=country, asn=asn, as_org=as_org)
+    raw = data.get("asn") or data.get("asNumber") or data.get("as_number")
+    org = ""
+    if isinstance(raw, dict):
+        org = _first_text(raw, "organization", "org", "name", "autonomousSystemOrganization")
+        raw = raw.get("number") or raw.get("asn") or raw.get("autonomousSystemNumber")
+    org = org or _first_text(data, "asOrg", "as_org", "asnOrg", "asn_org", "organization", "org", "isp")
+    return IPGeoInfo(ip=ip, country_code=_country_code(data), asn=_parse_asn_int(raw), as_org=org)
 
 
 def _parse_asn_int(value: Any) -> int | None:
@@ -341,8 +329,10 @@ def _extract_ips_from_surge_dns_json(payload: Any) -> list[str]:
     return ips
 
 
-class SurgeCliProber:
+class SurgeCliProber(SurgeCommand):
     """Prober backed by official `surge-cli --raw` (supports local & `--remote` Surge iOS)."""
+
+    backend = "surge-cli"
 
     def __init__(
         self,
@@ -354,38 +344,12 @@ class SurgeCliProber:
         timeout_seconds: float = 10.0,
         cache: ProbeCache | None = None,
     ) -> None:
-        self.cli_path = cli_path
-        self.remote = remote
-        self.password = password
+        super().__init__(cli_path=cli_path, remote=remote, password=password, timeout_seconds=timeout_seconds)
         self.interface = interface
-        self.timeout_seconds = timeout_seconds
         self.cache = cache
 
     def _run_raw(self, *args: str) -> Any:
-        cmd: list[str] = [self.cli_path, "--raw"]
-        stdin_data: str | None = None
-        if self.remote:
-            cmd.extend(["--remote", self.remote])
-        if self.password is not None:
-            cmd.append("--password-stdin")
-            stdin_data = self.password + "\n"
-        cmd.extend(args)
-
-        proc = subprocess.run(
-            cmd,
-            input=stdin_data,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout_seconds,
-            check=False,
-        )
-        if proc.returncode != 0:
-            stderr = proc.stderr.strip() or proc.stdout.strip()
-            raise RuntimeError(f"surge-cli exited with {proc.returncode}: {stderr}")
-        output = proc.stdout.strip()
-        if not output:
-            return {}
-        return json.loads(output)
+        return self._run_json(*args)
 
     def probe_ip(self, ip: str) -> IPGeoInfo | None:
         """Query Surge's local GeoIP + ASN database (100% offline, zero DNS traffic)."""
@@ -441,12 +405,36 @@ class SurgeCliProber:
             )
 
 
+def _parse_doh_response(payload: dict) -> tuple[list[str], list[str]]:
+    """Collect CNAMEs and addresses from a successful DNS JSON response."""
+    if payload.get("Status", 0) != 0:
+        raise ValueError(f"DNS status {payload['Status']}")
+    cnames: list[str] = []
+    ips: list[str] = []
+    for ans in payload.get("Answer", []) or []:
+        if not isinstance(ans, dict):
+            continue
+        ans_type = ans.get("type")
+        data = str(ans.get("data", "")).strip()
+        if not data:
+            continue
+        if ans_type == 5:  # CNAME
+            norm = normalize_host(data)
+            if norm.is_valid and not norm.is_ip:
+                cnames.append(norm.normalized)
+        elif ans_type in (1, 28):  # A / AAAA
+            ips.append(data)
+    return cnames, ips
+
+
 class DohProber:
     """Domestic encrypted DoH JSON resolver (zero local Surge DNS leak, zero UDP poisoning).
 
     Extracts both CNAME chain (type 5) and A/AAAA records (types 1 & 28).
     GeoIP/ASN lookup can be paired via `geo_lookup_fn` (e.g. SurgeCliProber.probe_ip).
     """
+
+    backend = "doh"
 
     def __init__(
         self,
@@ -489,22 +477,7 @@ class DohProber:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                     payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                cnames: list[str] = []
-                ips: list[str] = []
-                for ans in payload.get("Answer", []) or []:
-                    if not isinstance(ans, dict):
-                        continue
-                    ans_type = ans.get("type")
-                    data = str(ans.get("data", "")).strip()
-                    if not data:
-                        continue
-                    if ans_type == 5:  # CNAME
-                        norm = normalize_host(data)
-                        if norm.is_valid and not norm.is_ip:
-                            cnames.append(norm.normalized)
-                    elif ans_type in (1, 28):  # A / AAAA
-                        ips.append(data)
-                return cnames, ips
+                return _parse_doh_response(payload)
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 continue
@@ -534,14 +507,12 @@ class DohProber:
         for rrtype in ("A", "AAAA"):
             try:
                 cnames, ips = self._query_doh_type(hostname, rrtype)
-                for c in cnames:
-                    if c not in all_cnames:
-                        all_cnames.append(c)
+                all_cnames.extend(cnames)
                 all_ips.extend(ips)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{rrtype}:{exc}")
 
-        if not all_cnames and not all_ips and errors:
+        if errors:
             return ProbeResult(
                 hostname=hostname,
                 backend="doh",
@@ -560,7 +531,7 @@ class DohProber:
         result = ProbeResult(
             hostname=hostname,
             backend="doh",
-            cnames=tuple(all_cnames),
+            cnames=tuple(dict.fromkeys(all_cnames)),
             ips=public_ips,
             geo_records=tuple(geo_records),
             from_cache=False,
@@ -582,6 +553,8 @@ class HybridProber:
     4. Uses Surge's exact local GeoIP + ASN database (`surge-cli --raw geoip`),
        matching Surge's own `GEOIP,CN` and `IP-ASN` rules 1:1.
     """
+
+    backend = "hybrid-doh+surge-geoip"
 
     def __init__(
         self,

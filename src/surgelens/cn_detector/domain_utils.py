@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from typing import Iterator
+from pathlib import Path
 
 # Surge / Clash Fake-IP range (RFC 2544 benchmark network) and CGNAT (RFC 6598).
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
@@ -33,169 +34,23 @@ LOCAL_SPECIAL_SUFFIXES: frozenset[str] = frozenset(
     }
 )
 
-# Comprehensive multi-level public suffixes (zero external dependency eTLD+1 extraction).
-MULTI_LEVEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
-    {
-        # China Mainland functional second-level TLDs
-        "com.cn",
-        "net.cn",
-        "org.cn",
-        "gov.cn",
-        "edu.cn",
-        "ac.cn",
-        "mil.cn",
-        # China Mainland provincial / municipal second-level TLDs
-        "ah.cn",
-        "bj.cn",
-        "cq.cn",
-        "fj.cn",
-        "gd.cn",
-        "gs.cn",
-        "gx.cn",
-        "gz.cn",
-        "ha.cn",
-        "hb.cn",
-        "he.cn",
-        "hi.cn",
-        "hl.cn",
-        "hn.cn",
-        "jl.cn",
-        "js.cn",
-        "jx.cn",
-        "ln.cn",
-        "nm.cn",
-        "nx.cn",
-        "qh.cn",
-        "sc.cn",
-        "sd.cn",
-        "sh.cn",
-        "sn.cn",
-        "sx.cn",
-        "tj.cn",
-        "xj.cn",
-        "xz.cn",
-        "yn.cn",
-        "zj.cn",
-        "hk.cn",
-        "mo.cn",
-        "tw.cn",
-        # HK / MO / TW
-        "com.hk",
-        "net.hk",
-        "org.hk",
-        "edu.hk",
-        "gov.hk",
-        "idv.hk",
-        "com.mo",
-        "net.mo",
-        "org.mo",
-        "edu.mo",
-        "gov.mo",
-        "com.tw",
-        "net.tw",
-        "org.tw",
-        "edu.tw",
-        "gov.tw",
-        "idv.tw",
-        "club.tw",
-        "ebiz.tw",
-        "game.tw",
-        # Common international multi-level public suffixes
-        "co.uk",
-        "org.uk",
-        "ac.uk",
-        "gov.uk",
-        "me.uk",
-        "net.uk",
-        "ltd.uk",
-        "co.jp",
-        "ne.jp",
-        "or.jp",
-        "ac.jp",
-        "go.jp",
-        "ed.jp",
-        "gr.jp",
-        "lg.jp",
-        "co.kr",
-        "or.kr",
-        "ne.kr",
-        "go.kr",
-        "re.kr",
-        "pe.kr",
-        "ac.kr",
-        "com.sg",
-        "net.sg",
-        "org.sg",
-        "edu.sg",
-        "gov.sg",
-        "com.au",
-        "net.au",
-        "org.au",
-        "edu.au",
-        "gov.au",
-        "asn.au",
-        "id.au",
-        "co.nz",
-        "net.nz",
-        "org.nz",
-        "govt.nz",
-        "ac.nz",
-        "com.br",
-        "net.br",
-        "org.br",
-        "gov.br",
-        "edu.br",
-        "com.mx",
-        "org.mx",
-        "gob.mx",
-        "edu.mx",
-        "co.in",
-        "net.in",
-        "org.in",
-        "gov.in",
-        "ac.in",
-        "com.my",
-        "net.my",
-        "org.my",
-        "gov.my",
-        "edu.my",
-        "com.vn",
-        "net.vn",
-        "org.vn",
-        "gov.vn",
-        "edu.vn",
-        "co.id",
-        "or.id",
-        "ac.id",
-        "go.id",
-        "web.id",
-        "com.tr",
-        "org.tr",
-        "gov.tr",
-        "edu.tr",
-        "com.ru",
-        "net.ru",
-        "org.ru",
-        "com.ua",
-        "org.ua",
-        "net.ua",
-        "com.ar",
-        "org.ar",
-        "gov.ar",
-        "co.za",
-        "org.za",
-        "gov.za",
-        "co.th",
-        "in.th",
-        "or.th",
-        "go.th",
-        "ac.th",
-        "com.ph",
-        "org.ph",
-        "gov.ph",
-        "eu.org",
-    }
-)
+# Vendored Public Suffix List (ICANN + PRIVATE). Never fetch it during an audit.
+def _load_public_suffixes() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    exact, wildcards, exceptions = set(), set(), set()
+    path = Path(__file__).with_name("public_suffix_list.dat")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("//"):
+            continue
+        target = exceptions if line.startswith("!") else wildcards if line.startswith("*.") else exact
+        target.add(line.removeprefix("!").removeprefix("*.").encode("idna").decode("ascii").lower())
+    return frozenset(exact), frozenset(wildcards), frozenset(exceptions)
+
+
+_PUBLIC_SUFFIXES, _WILDCARDS, _EXCEPTIONS = _load_public_suffixes()
+# Retain tenant boundaries from older PRIVATE lists even after a provider delists.
+_PUBLIC_SUFFIXES |= {"1kapp.com", "appchizi.com", "applinzi.com", "sinaapp.com", "vipsinaapp.com"}
+MULTI_LEVEL_PUBLIC_SUFFIXES = frozenset(s for s in _PUBLIC_SUFFIXES if "." in s)
+
 
 # Shared multi-tenant hosting/CDN/PaaS suffixes where collapsing to eTLD+1
 # (e.g. DOMAIN-SUFFIX,github.io,DIRECT or DOMAIN-SUFFIX,aliyuncs.com,DIRECT)
@@ -301,26 +156,15 @@ def is_special_or_private_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Addre
     return False, False
 
 
+_URL_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
 def _strip_scheme_path_and_port(raw: str) -> str:
-    """Extract the bare host portion from host, host:port, [ipv6]:port, or URL-like input."""
-    text = raw.strip()
-    if not text:
-        return ""
-
-    # Strip scheme if caller accidentally passes a URL
-    if "://" in text:
-        text = text.split("://", 1)[1]
-    # Strip path / query / fragment
+    """Extract the authority without following URL-like text in query parameters."""
+    text = _URL_SCHEME.sub("", raw.strip(), count=1)
     for sep in ("/", "?", "#"):
-        if sep in text:
-            text = text.split(sep, 1)[0]
-    # Strip userinfo@
-    if "@" in text:
-        text = text.rsplit("@", 1)[1]
-
-    text = text.strip()
-    if not text:
-        return ""
+        text = text.partition(sep)[0]
+    text = text.rsplit("@", 1)[-1].strip()
 
     # Bracketed IPv6: [2001:db8::1]:443 or [2001:db8::1]
     if text.startswith("["):
@@ -340,12 +184,7 @@ def _strip_scheme_path_and_port(raw: str) -> str:
 
 def normalize_host(raw: str) -> NormalizedHost:
     """Normalize a raw hostname or IP literal and classify structural edge cases."""
-    candidate = _strip_scheme_path_and_port(raw)
-    if not candidate:
-        return NormalizedHost(raw=raw, normalized="", is_valid=False)
-
-    # Remove trailing DNS root dot(s)
-    candidate = candidate.rstrip(".")
+    candidate = _strip_scheme_path_and_port(raw).rstrip(".")
     if not candidate:
         return NormalizedHost(raw=raw, normalized="", is_valid=False)
 
@@ -366,6 +205,10 @@ def normalize_host(raw: str) -> NormalizedHost:
             is_private_or_special_ip=is_special,
         )
 
+    return _normalize_domain(raw, candidate)
+
+
+def _normalize_domain(raw: str, candidate: str) -> NormalizedHost:
     # Convert Unicode IDN to ASCII punycode safely
     lowered = candidate.lower()
     if not lowered.isascii():
@@ -413,21 +256,44 @@ def normalize_host(raw: str) -> NormalizedHost:
     )
 
 
-def extract_root_domain(domain: str) -> str:
-    """Extract eTLD+1 (registrable root domain) using built-in multi-level public suffixes."""
-    cleaned = domain.strip().lower().rstrip(".")
-    if not cleaned:
-        return ""
-    labels = cleaned.split(".")
-    if len(labels) <= 2:
-        return cleaned
+def _public_suffix_length(labels: list[str]) -> int:
+    # The prevailing PSL rule is the longest match, except for explicit exceptions.
+    for i in range(len(labels) - 1):
+        suffix = ".".join(labels[i:])
+        if suffix in _EXCEPTIONS:
+            return len(labels) - i - 1
+        if suffix in _PUBLIC_SUFFIXES or ".".join(labels[i+1:]) in _WILDCARDS:
+            return len(labels) - i
+    return 1
 
-    last_two = ".".join(labels[-2:])
-    if last_two in MULTI_LEVEL_PUBLIC_SUFFIXES:
-        if len(labels) >= 3:
-            return ".".join(labels[-3:])
-        return cleaned
-    return last_two
+
+def extract_root_domain(domain: str) -> str:
+    """Return eTLD+1 for a normalized hostname, or the input if it is a public suffix."""
+    labels = domain.strip().lower().rstrip(".").split(".")
+    return ".".join(labels[-(_public_suffix_length(labels) + 1):])
+
+
+# A parent that spans a delegated suffix would also route unrelated tenants.
+_DELEGATED_PARENTS = frozenset(
+    ".".join(parts[i:])
+    for suffix in MULTI_LEVEL_PUBLIC_SUFFIXES | _WILDCARDS | SHARED_MULTI_TENANT_SUFFIXES
+    for parts in [suffix.split(".")]
+    for i in range(1, len(parts) - 1)
+)
+
+
+def spans_registrations(domain: str) -> bool:
+    """Whether a suffix would route unrelated registrants or delegated namespaces."""
+    labels = domain.split(".")
+    return (
+        len(labels) <= _public_suffix_length(labels)
+        or domain in _WILDCARDS
+        or domain in _DELEGATED_PARENTS
+    )
+
+
+def is_safe_suffix(domain: str) -> bool:
+    return not spans_registrations(domain) and domain not in SHARED_MULTI_TENANT_SUFFIXES
 
 
 def iter_domain_suffixes(domain: str, *, include_tld: bool = False) -> Iterator[str]:
@@ -443,7 +309,7 @@ def iter_domain_suffixes(domain: str, *, include_tld: bool = False) -> Iterator[
     min_labels = 1 if include_tld else 2
     if len(labels) < min_labels:
         return
-    for idx in range(0, len(labels) - min_labels + 1):
+    for idx in range(len(labels) - min_labels + 1):
         yield ".".join(labels[idx:])
 
 
@@ -460,6 +326,11 @@ def is_shared_multi_tenant_domain(domain: str) -> str | None:
     return match_suffix_set(domain, SHARED_MULTI_TENANT_SUFFIXES)
 
 
+def parent_suffixes(domains: Iterable[str]) -> set[str]:
+    """All proper parent rules capable of covering at least one named host."""
+    return {s for domain in domains for s in iter_domain_suffixes(domain) if s != domain}
+
+
 def prune_redundant_domains(
     suffixes: set[str] | frozenset[str],
     exacts: set[str] | frozenset[str] = frozenset(),
@@ -468,25 +339,10 @@ def prune_redundant_domains(
 
     Returns `(sorted_suffixes, sorted_exacts, pruned_count)`.
     """
-    pruned = 0
-    kept_suffixes: list[str] = []
-    for domain in sorted(suffixes, key=lambda d: (d.count("."), d)):
-        parts = domain.split(".")
-        if any(".".join(parts[idx:]) in suffixes for idx in range(1, len(parts) - 1)):
-            pruned += 1
-        else:
-            kept_suffixes.append(domain)
-
-    kept_suffix_set = set(kept_suffixes)
-    kept_exacts: list[str] = []
-    for domain in sorted(exacts):
-        if any(s in kept_suffix_set for s in iter_domain_suffixes(domain, include_tld=False)):
-            pruned += 1
-        else:
-            kept_exacts.append(domain)
-
-    kept_suffixes.sort()
-    kept_exacts.sort()
+    # Test against the full set: a pruned parent is itself covered by an ancestor.
+    kept_suffixes = sorted(d for d in suffixes if not match_suffix_set(d.partition(".")[2], suffixes))
+    kept_exacts = sorted(d for d in exacts if not match_suffix_set(d, suffixes))
+    pruned = len(suffixes) + len(exacts) - len(kept_suffixes) - len(kept_exacts)
     return kept_suffixes, kept_exacts, pruned
 
 

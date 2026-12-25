@@ -9,11 +9,18 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import subprocess
-from dataclasses import dataclass
-from typing import Any, Callable, Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
 
-from surgelens.cn_detector.prober import DEFAULT_SURGE_CLI_PATH
+DEFAULT_SURGE_CLI_PATH = "/Applications/Surge.app/Contents/Applications/surge-cli"
+
+
+class InvalidSurgeResponse(ValueError):
+    """A successful CLI invocation returned unusable data."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +78,8 @@ class RequestEvent:
     status: str = ""
     remark: str = ""
     start_date: float = 0.0
+    engine_id: str = ""
+    completed: bool | None = None
 
     @property
     def is_final(self) -> bool:
@@ -80,6 +89,19 @@ class RequestEvent:
     def is_unexpected_failure(self) -> bool:
         """True for genuine connection/timeout failures, excluding intentional REJECT rules."""
         return self.failed and not self.rejected and "REJECT" not in self.policy_name.upper()
+
+
+def _logical_condition(text: str) -> str:
+    # Stop where the condition block closes: policy names may contain parentheses too.
+    depth = 0
+    for idx, char in enumerate(text):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[: idx + 1]
+    return text
 
 
 def canonical_rule_key(rule_line: str) -> str:
@@ -104,20 +126,11 @@ def canonical_rule_key(rule_line: str) -> str:
 
     # Handle compound logic rules (AND/OR/NOT) by keeping the full condition block
     if upper.startswith(("AND,", "OR,", "NOT,")):
-        # Stop where the condition block closes: policy names may contain parentheses too.
-        depth = 0
-        for idx, char in enumerate(text):
-            if char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-                if depth == 0:
-                    return text[: idx + 1]
-        return text
+        return _logical_condition(text)
 
     try:
         row = next(csv.reader([text]))
-    except Exception:  # noqa: BLE001
+    except csv.Error:
         row = text.split(",")
 
     if len(row) >= 2:
@@ -135,12 +148,12 @@ def is_comment_or_empty_rule(rule_line: str) -> bool:
 
 
 @dataclass(slots=True)
-class SurgeClient:
-    """Wrapper around `/Applications/Surge.app/Contents/Applications/surge-cli --raw`."""
+class SurgeCommand:
+    """Common transport for local and remote surge-cli commands."""
 
     cli_path: str = DEFAULT_SURGE_CLI_PATH
     remote: str | None = None
-    password: str | None = None
+    password: str | None = field(default=None, repr=False)
     timeout_seconds: float = 15.0
 
     def _build_cmd(self, *args: str) -> list[str]:
@@ -171,10 +184,14 @@ class SurgeClient:
             return {}
         return json.loads(output)
 
+
+class SurgeClient(SurgeCommand):
+    """Read-only routing and request data from Surge."""
+
     def get_status(self) -> SurgeStatus:
         data = self._run_json("status")
-        if not isinstance(data, dict):
-            return SurgeStatus()
+        if not isinstance(data, dict) or not data or data.get("error"):
+            raise InvalidSurgeResponse("Invalid Surge status, cannot identify the current session")
         return SurgeStatus(
             profile=str(data.get("profile") or ""),
             profile_path=str(data.get("profile-path") or ""),
@@ -198,33 +215,33 @@ class SurgeClient:
     def dump_rules(self) -> list[str]:
         """Return active non-comment rule lines in evaluation order."""
         data = self._run_json("dump", "rule")
-        raw_rules = data.get("rules", []) if isinstance(data, dict) else []
-        return [str(r).strip() for r in raw_rules if isinstance(r, str) and not is_comment_or_empty_rule(r)]
+        raw_rules = data.get("rules") if isinstance(data, dict) and not data.get("error") else None
+        if not isinstance(raw_rules, list) or any(not isinstance(r, str) for r in raw_rules):
+            raise InvalidSurgeResponse("Invalid dump rule response, refusing to replace inventory")
+        rules = [r.strip() for r in raw_rules if not is_comment_or_empty_rule(r)]
+        if raw_rules and not rules:
+            raise InvalidSurgeResponse("No usable rules in dump rule response")
+        return rules
 
     def dump_rule_usage(self) -> dict[str, int]:
         """Return raw rule-usage counter map `{raw_key: hit_count}`."""
         data = self._run_json("dump", "rule-usage")
-        rules = data.get("rules", {}) if isinstance(data, dict) else {}
-        out: dict[str, int] = {}
-        if isinstance(rules, dict):
-            for k, v in rules.items():
-                try:
-                    out[str(k)] = int(v)
-                except (TypeError, ValueError):
-                    continue
-        return out
+        rules = data.get("rules") if isinstance(data, dict) and not data.get("error") else None
+        if not isinstance(rules, dict):
+            raise InvalidSurgeResponse("Invalid dump rule-usage response")
+        return {str(k): _counter(v, "rule-usage") for k, v in rules.items()}
 
     def dump_traffic_stat_records(self, period: str = "today") -> list[TrafficStatRecord]:
         """Return aggregated host x policy x interface records for `today|this-month|last-month`."""
         data = self._run_json("dump", "traffic-stat-records", period, timeout=30.0)
-        rows = data.get("result", []) if isinstance(data, dict) else []
+        rows = data.get("result") if isinstance(data, dict) and not data.get("error") else None
         records: list[TrafficStatRecord] = []
         if not isinstance(rows, list):
-            return records
+            raise InvalidSurgeResponse("Invalid traffic-stat-records response, refusing to replace snapshot")
         for row in rows:
-            if not isinstance(row, dict):
-                continue
-            host = str(row.get("host") or "").strip()
+            if not isinstance(row, dict) or not isinstance(row.get("host"), str):
+                raise InvalidSurgeResponse("Invalid traffic-stat-records row")
+            host = row["host"].strip()
             if not host:
                 continue
             records.append(
@@ -232,11 +249,13 @@ class SurgeClient:
                     host=host,
                     policy=str(row.get("policy") or ""),
                     interface=str(row.get("interface") or ""),
-                    request_count=int(row.get("requestCount") or 0),
-                    up_bytes=int(row.get("up") or 0),
-                    down_bytes=int(row.get("down") or 0),
+                    request_count=_counter(row.get("requestCount"), "requestCount"),
+                    up_bytes=_counter(row.get("up", 0), "up"),
+                    down_bytes=_counter(row.get("down", 0), "down"),
                 )
             )
+        if rows and not records:
+            raise InvalidSurgeResponse("No usable hosts in traffic-stat-records response")
         return records
 
     def dump_host_process_breakdown(self, period: str = "today") -> dict[str, dict[str, int]]:
@@ -266,8 +285,8 @@ class SurgeClient:
                 pair = stats.get(period_key)
                 if isinstance(pair, list) and len(pair) >= 2:
                     total_bytes = int(pair[0] or 0) + int(pair[1] or 0)
-                    if total_bytes > 0 or period_key in stats:
-                        procs[str(proc_path)] = max(1, total_bytes)
+                    if total_bytes > 0:
+                        procs[str(proc_path)] = total_bytes
             if procs:
                 mapping[cleaned_host] = procs
         return mapping
@@ -277,11 +296,16 @@ class SurgeClient:
         data = self._run_json("rule", "match", host, str(port))
         if not isinstance(data, dict):
             return RuleMatchResult(rule="", policy="")
-        src = data.get("rule-source") if isinstance(data.get("rule-source"), dict) else {}
+        rule = data.get("rule")
+        if data.get("error") or not isinstance(rule, str) or not rule.strip():
+            raise InvalidSurgeResponse("Missing or invalid rule match")
+        src = data.get("rule-source")
+        if not isinstance(src, dict):
+            src = {}
         sub = data.get("matched-sub-rules")
         sub_tuple = tuple(str(x) for x in sub) if isinstance(sub, list) else ()
         return RuleMatchResult(
-            rule=str(data.get("rule") or ""),
+            rule=rule.strip(),
             policy=str(data.get("policy") or ""),
             source_file=str(src.get("file") or ""),
             source_line=int(src.get("line") or 0),
@@ -291,14 +315,12 @@ class SurgeClient:
     def dump_recent_requests(self) -> list[RequestEvent]:
         """Return recent request records from Surge's in-memory buffer (100% offline)."""
         data = self._run_json("dump", "recent", timeout=20.0)
-        raw_reqs = data.get("requests", []) if isinstance(data, dict) else []
-        events: list[RequestEvent] = []
-        if isinstance(raw_reqs, list):
-            for item in raw_reqs:
-                ev = parse_request_event(item)
-                if ev is not None:
-                    events.append(ev)
-        return events
+        return _request_batch(data, "requests")
+
+    def dump_request_updates(self) -> list[RequestEvent]:
+        """Read active and recent records in one call, including the evaluated rule."""
+        data = self._run_json("dump", "request", timeout=5.0)
+        return _request_batch(data, "active-requests", "recent-requests")
 
     def open_watch_request_process(self) -> subprocess.Popen[str]:
         """Spawn streaming `surge-cli --raw watch request` subprocess."""
@@ -316,6 +338,44 @@ class SurgeClient:
             proc.stdin.flush()
             proc.stdin.close()
         return proc
+
+
+def _counter(value: Any, field_name: str) -> int:
+    """Reject corrupt counters before they can replace a known-good snapshot."""
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise InvalidSurgeResponse(f"Invalid {field_name} counter")
+    return value
+
+
+def _request_batch(data: Any, *keys: str) -> list[RequestEvent]:
+    if not isinstance(data, dict) or data.get("error"):
+        raise InvalidSurgeResponse("Invalid request dump")
+    events = []
+    for key in keys:
+        rows = data.get(key, []) if key == "active-requests" else data.get(key)
+        if not isinstance(rows, list):
+            raise InvalidSurgeResponse(f"Invalid {key} array")
+        for item in rows:
+            try:
+                event = parse_request_event(item)
+            except (TypeError, ValueError, OverflowError):
+                continue  # One damaged row should not discard the rest of the buffer.
+            if event is not None:
+                events.append(event)
+    return events
+
+
+def _request_timestamp(raw: Any) -> float:
+    stamp = float(raw or 0)
+    if not math.isfinite(stamp) or stamp < 0:
+        raise InvalidSurgeResponse("Invalid request timestamp")
+    try:
+        datetime.fromtimestamp(stamp)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise InvalidSurgeResponse("Request timestamp out of range") from exc
+    return stamp
 
 
 def parse_request_event(item: Any) -> RequestEvent | None:
@@ -340,7 +400,7 @@ def parse_request_event(item: Any) -> RequestEvent | None:
     return RequestEvent(
         request_id=int(item.get("id") or 0),
         remote_host=remote_host,
-        rule=str(item.get("rule") or ""),
+        rule=str(item.get("rule") or "").strip(),
         policy_name=str(item.get("policyName") or item.get("policy") or ""),
         original_policy_name=str(item.get("originalPolicyName") or ""),
         process_name=process_name,
@@ -350,7 +410,9 @@ def parse_request_event(item: Any) -> RequestEvent | None:
         rejected=bool(item.get("rejected", False)),
         status=str(item.get("status") or ""),
         remark=str(item.get("remark") or ""),
-        start_date=float(item.get("startDate") or 0.0),
+        start_date=_request_timestamp(item.get("startDate")),
+        engine_id=str(item.get("engineIdentifier") or ""),
+        completed=item.get("completed"),
     )
 
 
@@ -362,7 +424,7 @@ def iter_json_stream(
     Text that cannot belong to an object is passed to `on_discard` and dropped: keeping it
     buffered would make every later event unparseable for the rest of the session.
     """
-    buf: list[str] = []
+    buf = ""
 
     def _discard(text: str) -> None:
         if on_discard is not None:
@@ -376,17 +438,9 @@ def iter_json_stream(
         # Nested braces of a pretty-printed object are indented, so "{" in the first column
         # always starts a new record and whatever is still buffered was truncated.
         if buf and raw_line.startswith("{"):
-            _discard("".join(buf))
-            buf = []
-        # Fast path: single-line JSON object
-        if not buf and line.startswith("{") and line.endswith("}"):
-            try:
-                yield json.loads(line)
-                continue
-            except json.JSONDecodeError:
-                pass
-        buf.append(raw_line)
-        joined = "".join(buf).lstrip()
+            _discard(buf)
+            buf = ""
+        joined = (buf + raw_line).lstrip()
         while joined:
             try:
                 obj, idx = decoder.raw_decode(joined)
@@ -397,4 +451,6 @@ def iter_json_stream(
         if joined and not joined.startswith("{"):
             _discard(joined)
             joined = ""
-        buf = [joined] if joined else []
+        buf = joined
+    if buf:
+        _discard(buf)

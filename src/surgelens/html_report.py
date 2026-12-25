@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
+from surgelens.cn_detector.aggregator import CN_CLASSES
 from surgelens.cn_detector.models import (
     AggregatedRecommendation,
     Classification,
@@ -21,7 +22,7 @@ from surgelens.cn_detector.models import (
 )
 
 if TYPE_CHECKING:
-    from surgelens.pipeline import AuditReport
+    from surgelens.reporting import AuditReport
 
 _TEMPLATE_PATH = Path(__file__).with_name("report_template.html")
 
@@ -34,7 +35,6 @@ _CLASS_LABELS: dict[Classification, str] = {
     Classification.UNKNOWN: "尚未判定",
     Classification.LOCAL_OR_SPECIAL: "本地地址",
 }
-_CN_CLASSES = (Classification.CONFIRMED_CN, Classification.PROBED_CN, Classification.LIKELY_CN)
 
 # Classifier signals are English; unmatched ones are shown verbatim rather than hidden.
 _REASON_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -136,14 +136,14 @@ def _rule_parts(rule_text: str) -> tuple[str, str]:
     return name, f"{parts[0]}{policy}{source}"
 
 
+def _selectable(rec: AggregatedRecommendation) -> bool:
+    return rec.classification in CN_CLASSES and rec.rule_kind != RuleSuggestionKind.NONE and bool(rec.rule_target)
+
+
 def _payload(report: AuditReport) -> str:
     items = []
     for idx, rec in enumerate(report.recommendations):
-        selectable = (
-            rec.classification in _CN_CLASSES
-            and rec.rule_kind != RuleSuggestionKind.NONE
-            and bool(rec.rule_target)
-        )
+        selectable = _selectable(rec)
         items.append(
             {
                 "id": idx,
@@ -169,11 +169,7 @@ def _render_rows(report: AuditReport) -> str:
         name = _display_name(rec)
         label = _CLASS_LABELS[rec.classification]
         pick = ""
-        if (
-            rec.classification in _CN_CLASSES
-            and rec.rule_kind != RuleSuggestionKind.NONE
-            and rec.rule_target
-        ):
+        if _selectable(rec):
             pick = f'<input type="checkbox" class="pick" value="{idx}" aria-label="{_esc(name)} 改走直连">'
         subs = ""
         if rec.subdomain_count > 1:
@@ -223,7 +219,7 @@ def _render_benchmark(report: AuditReport) -> str:
     points = [
         p
         for p in report.benchmarks
-        if (p.profile_name, p.device_name) == (latest.profile_name, latest.device_name)
+        if p.comparable_to(latest)
     ][::-1]
     note = "规则集最坏情况下的单次匹配耗时"
     if len(points) >= 2:
@@ -278,6 +274,8 @@ def _render_idle_rules(report: AuditReport) -> str:
     for rule in report.zombie_rules:
         name, detail = _rule_parts(rule.rule_text)
         detail = detail.split("，来自 ")[0]
+        if rule.source_file:
+            detail = f"{detail} · {rule.source_file}"
         items.append(
             f'<li title="{_esc(rule.rule_text)}">{_esc(name)}<span class="quiet">{_esc(detail)}</span></li>'
         )
@@ -304,11 +302,11 @@ def _headline(report: AuditReport) -> tuple[str, str]:
     if not recs:
         return (
             "FINAL 里没有可审计的域名",
-            f"最近 {report.days} 天没有请求数达到 {report.min_hits} 次的记录。"
-            "先运行 surgelens snapshot 采集，或调低 --min-hits。",
+            (f"最近 {report.days} 天没有请求数达到 {report.min_hits} 次的记录。"
+            "先运行 surgelens snapshot 采集，或调低 --min-hits。"),
         )
     confirmed = [r for r in recs if r.classification == Classification.CONFIRMED_CN]
-    review = sum(r.classification in _CN_CLASSES for r in recs) - len(confirmed)
+    review = sum(r.classification in CN_CLASSES for r in recs) - len(confirmed)
     review_note = f"另有 {review} 个疑似国内，需要你来判断。" if review else ""
     if not confirmed:
         return "没有确认的国内站点漏进 FINAL", review_note or "这个窗口内不需要新增直连规则。"
@@ -340,10 +338,7 @@ def render_static_html_report(report: AuditReport) -> str:
     if report.decisions:
         list_note += f"你标记过的 {len(report.decisions)} 个域名不再列出。"
 
-    has_cn_rule = any(
-        r.classification in _CN_CLASSES and r.rule_kind != RuleSuggestionKind.NONE and r.rule_target
-        for r in report.recommendations
-    )
+    has_cn_rule = any(map(_selectable, report.recommendations))
     values = {
         "context": _esc("，".join(context)),
         "headline": _esc(headline),

@@ -13,17 +13,19 @@ Pipeline order (fixing precedence & false-positive bugs in naive L1->L2->L3->L4)
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
 
 from surgelens.cn_detector.domain_db import DomainDatabase
 from surgelens.cn_detector.domain_utils import (
     NormalizedHost,
+    is_safe_suffix,
     is_shared_multi_tenant_domain,
     iter_domain_suffixes,
     match_suffix_set,
     normalize_host,
     normalize_process_name,
+    parent_suffixes,
 )
 from surgelens.cn_detector.models import (
     Classification,
@@ -49,7 +51,6 @@ from surgelens.cn_detector.rules_data import (
     HARD_OVERSEAS_SUFFIXES,
     MAINLAND_CLOUD_REGION_RE,
     MULTI_REGION_CN_CLOUD_SUFFIXES,
-    NEUTRAL_PROCESSES,
     NON_MAINLAND_CCTLDS,
     OVERSEAS_CLOUD_REGION_RE,
     OVERSEAS_PROCESSES,
@@ -114,6 +115,7 @@ class CNClassifier:
             - self._norm_set(self.config.removed_grey_zone)
         )
         self._cn_cdn_infra = CN_CDN_INFRA_SUFFIXES | self._norm_set(self.config.extra_cn_cdn_infra)
+        self._protected_parents = parent_suffixes(self._hard_overseas | self._grey_zone)
         self._dedicated_cn_procs = DEDICATED_CN_PROCESSES | {
             normalize_process_name(p) for p in self.config.extra_dedicated_cn_processes if p.strip()
         }
@@ -206,7 +208,11 @@ class CNClassifier:
             or (self.config.probe_likely_cn and result.classification == Classification.LIKELY_CN)
         )
         if eligible_for_l4 and self.probe_cache is not None:
-            cached = self.probe_cache.get_offline_geo_result(norm.normalized)
+            backend = getattr(self.prober, "backend", None)
+            cached = (
+                self.probe_cache.get(norm.normalized, backend=backend, require_geo=backend != "doh")
+                if backend else self.probe_cache.get_offline_geo_result(norm.normalized)
+            )
             if cached is not None:
                 return self._apply_l4_probe(result, cached)
 
@@ -335,6 +341,9 @@ class CNClassifier:
     ) -> ClassificationResult | None:
         hostname, root_domain = norm.normalized, norm.root_domain
 
+        if self.domain_db.is_excluded(hostname):
+            return None
+
         inst_match = match_suffix_set(hostname, CN_INSTITUTIONAL_SUFFIXES)
         if inst_match is not None:
             signals.append(Signal("L1", "cn_institutional_tld", 1.0,
@@ -434,12 +443,10 @@ class CNClassifier:
 
         clamped = max(-1.0, min(1.0, score))
         if clamped >= self.config.likely_cn_threshold:
-            preferred = cn_cdn_match or (root_domain if norm.tld in CN_CCTLDS else hostname)
-            kind, target = self._safe_rule_suggestion(hostname, root_domain, preferred)
             return self._make_result(
                 obs.hostname, hostname, root_domain, Classification.LIKELY_CN,
                 min(0.90, 0.50 + 0.40 * min(clamped, 1.0)), clamped, "L2", signals,
-                rule_kind=kind, rule_target=target, decision=decision,
+                rule_kind=RuleSuggestionKind.DOMAIN, rule_target=hostname, decision=decision,
             )
         if clamped <= self.config.overseas_threshold:
             return self._make_result(
@@ -453,13 +460,8 @@ class CNClassifier:
             signals, decision=decision,
         )
 
-    def _score_process_affinity(
-        self, process_counts: Mapping[str, int]
-    ) -> tuple[float, Signal | None]:
-        if not process_counts:
-            return 0.0, None
-
-        dedicated_cn = superapp_cn = overseas = neutral = other = 0
+    def _process_counts(self, process_counts: Mapping[str, int]) -> tuple[int, int, int, int, str]:
+        dedicated_cn = superapp_cn = overseas = total = 0
         cn_names: list[str] = []
 
         for proc, raw_count in process_counts.items():
@@ -467,6 +469,7 @@ class CNClassifier:
             norm_proc = normalize_process_name(proc)
             if count == 0 or not norm_proc:
                 continue
+            total += count
             if norm_proc in self._overseas_procs:
                 overseas += count
             elif norm_proc in self._dedicated_cn_procs:
@@ -475,16 +478,15 @@ class CNClassifier:
             elif norm_proc in self._superapp_cn_procs:
                 superapp_cn += count
                 cn_names.append(norm_proc)
-            elif norm_proc in NEUTRAL_PROCESSES:
-                neutral += count
-            else:
-                other += count
+        names = ", ".join(sorted(set(cn_names))[:3])
+        return dedicated_cn, superapp_cn, overseas, total, names
 
-        total = dedicated_cn + superapp_cn + overseas + neutral + other
+    def _score_process_affinity(
+        self, process_counts: Mapping[str, int]
+    ) -> tuple[float, Signal | None]:
+        dedicated_cn, superapp_cn, overseas, total, proc_summary = self._process_counts(process_counts)
         if total == 0:
             return 0.0, None
-
-        proc_summary = ", ".join(sorted(set(cn_names))[:3])
         if overseas > 0 and (overseas / total) >= 0.50:
             return -0.55, Signal("L2", "overseas_process_affinity", -0.55,
                                  f"Dominated by overseas app processes ({overseas}/{total} hits, {overseas / total:.0%})")
@@ -494,7 +496,7 @@ class CNClassifier:
 
         cn_total = dedicated_cn + superapp_cn
         if cn_total >= self.config.superapp_min_hits and (cn_total / total) >= 0.80 and overseas == 0:
-            if neutral == 0 and other == 0 and cn_total >= self.config.superapp_exclusive_high_volume_hits:
+            if cn_total == total and cn_total >= self.config.superapp_exclusive_high_volume_hits:
                 return 0.55, Signal("L2", "superapp_cn_exclusive_high_volume", 0.55,
                                     f"Exclusively hit by CN super-app(s) ({proc_summary}, {cn_total} hits, 100% purity)")
             return 0.38, Signal("L2", "superapp_cn_process_hint", 0.38,
@@ -531,7 +533,7 @@ class CNClassifier:
             [Signal("L0", "public_ip_literal", 0.0, f"Public IP literal ({norm.normalized}); cannot emit DOMAIN-SUFFIX")],
             decision=decision,
         )
-        if decision is None and self.probe_cache is not None:
+        if decision is None and self.probe_cache is not None and getattr(self.prober, "backend", None) != "doh":
             cached_geo = self.probe_cache.get_ip_geo(norm.normalized)
             if cached_geo is not None:
                 return self._finalize_ip_probe(base, cached_geo, from_cache=True)
@@ -603,8 +605,16 @@ class CNClassifier:
                                   f"Mixed Mainland and non-Mainland IPs resolved: {countries}"))
             return self._with_probe(base, Classification.GREY_ZONE, 0.82, 0.0, "L4", signals, probe)
 
+        if not probe.complete_geo:
+            signals.append(Signal("L4", "incomplete_geo", 0.0,
+                                  f"GeoIP coverage incomplete ({len(valid_geo)}/{len(probe.ips)} addresses)"))
+            return self._with_probe(
+                base, base.classification, base.confidence, base.score, base.matched_layer, signals, probe,
+                rule_kind=base.recommended_rule_kind, rule_target=base.recommended_target,
+            )
+
         if cn_records:
-            kind, target = self._safe_rule_suggestion(base.hostname, base.root_domain, base.hostname)
+            kind, target = RuleSuggestionKind.DOMAIN, base.hostname
             cn_asn_records = [g for g in cn_records if g.asn is not None and g.asn in self._cn_asns]
             if cn_asn_records or cn_cdn is not None:
                 asn_desc = ", ".join(f"AS{g.asn}" for g in cn_asn_records[:3]) if cn_asn_records else "CN CDN CNAME"
@@ -631,18 +641,7 @@ class CNClassifier:
                                   f"All {len(non_cn_records)} public IP(s) outside Mainland China: {countries}"))
             return self._with_probe(base, Classification.OVERSEAS, 0.88, -0.88, "L4", signals, probe)
 
-        if cn_cdn is not None:
-            kind, target = self._safe_rule_suggestion(base.hostname, base.root_domain, base.hostname)
-            return self._with_probe(
-                base, Classification.PROBED_CN, 0.85, 0.85, "L4", signals, probe,
-                rule_kind=kind, rule_target=target,
-            )
-
-        signals.append(Signal("L4", "probe_no_public_ip_or_geo", 0.0, "L4 probe returned no public IP/GeoIP data"))
-        return self._with_probe(
-            base, base.classification, base.confidence, base.score, base.matched_layer, signals, probe,
-            rule_kind=base.recommended_rule_kind, rule_target=base.recommended_target,
-        )
+        raise AssertionError("complete GeoIP response with no country records")
 
     # ------------------------------------------------------------------
     # Helpers
@@ -710,14 +709,15 @@ class CNClassifier:
             probe_result=probe,
         )
 
-    @staticmethod
     def _safe_rule_suggestion(
-        hostname: str, root_domain: str, preferred_suffix: str
+        self, hostname: str, root_domain: str, preferred_suffix: str
     ) -> tuple[RuleSuggestionKind, str]:
         """Choose the safest Surge rule type (never widen a shared multi-tenant suffix)."""
         target = preferred_suffix or root_domain or hostname
+        if self.domain_db.covers_exclusion(target) or target in self._protected_parents:
+            return RuleSuggestionKind.DOMAIN, hostname
         if is_shared_multi_tenant_domain(target) is not None or is_shared_multi_tenant_domain(hostname) is not None:
             return RuleSuggestionKind.DOMAIN, hostname
-        if target and "." in target:
+        if is_safe_suffix(target) and (target == root_domain or target.endswith("." + root_domain)):
             return RuleSuggestionKind.DOMAIN_SUFFIX, target
         return RuleSuggestionKind.DOMAIN, hostname

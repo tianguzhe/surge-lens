@@ -110,6 +110,12 @@ class ProbeResult:
     error: str = ""
     probed_at: float = 0.0
 
+    @property
+    def complete_geo(self) -> bool:
+        """Every resolved address must have a country before asserting a unanimous result."""
+        located = {g.ip for g in self.geo_records if g.country_code}
+        return bool(self.ips) and set(self.ips) == located
+
 
 @dataclass(slots=True)
 class ClassificationResult:

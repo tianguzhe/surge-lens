@@ -5,7 +5,7 @@ from surgelens.cn_detector.aggregator import (
     render_markdown_summary,
     render_surge_rules,
 )
-from surgelens.cn_detector.classifier import CNClassifier, ClassifierConfig
+from surgelens.cn_detector.classifier import ClassifierConfig, CNClassifier
 from surgelens.cn_detector.domain_db import DomainDatabase, DomainMatch
 from surgelens.cn_detector.domain_utils import (
     NormalizedHost,

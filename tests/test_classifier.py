@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from surgelens.cn_detector.classifier import CNClassifier, ClassifierConfig
+from surgelens.cn_detector.classifier import ClassifierConfig, CNClassifier
 from surgelens.cn_detector.domain_db import DomainDatabase
 from surgelens.cn_detector.models import (
     Classification,

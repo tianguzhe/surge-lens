@@ -1,6 +1,6 @@
 # SurgeLens Auto-Built China Mainland DOMAIN-SET (lean)
-# Total: 885 (849 suffixes, 36 exact)
-# Pruned redundant: 6 | Stripped grey-zone/overseas: 27
+# Total: 884 (848 suffixes, 36 exact)
+# Pruned redundant: 6 | Stripped grey-zone/overseas: 28
 
 .10010.com
 .10086.cn
@@ -671,7 +671,6 @@
 .sifou.com
 .sina.cn
 .sina.com
-.sinaapp.com
 .sinaedge.com
 .sinaimg.cn
 .sinaimg.com

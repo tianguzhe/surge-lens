@@ -2,10 +2,10 @@
 
 from surgelens.cn_detector import (
     AggregatedRecommendation,
-    CNClassifier,
     Classification,
     ClassificationResult,
     ClassifierConfig,
+    CNClassifier,
     DomainDatabase,
     DomainObservation,
     Signal,

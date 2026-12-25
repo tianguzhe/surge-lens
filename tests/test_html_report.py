@@ -2,7 +2,11 @@ import json
 import re
 import unittest
 
-from surgelens.cn_detector.models import AggregatedRecommendation, Classification, RuleSuggestionKind
+from surgelens.cn_detector.models import (
+    AggregatedRecommendation,
+    Classification,
+    RuleSuggestionKind,
+)
 from surgelens.html_report import render_static_html_report
 from surgelens.pipeline import AuditReport
 from surgelens.storage import AnomalyRow, BenchmarkPoint, RuleUsageSummary
@@ -10,31 +14,31 @@ from surgelens.storage import AnomalyRow, BenchmarkPoint, RuleUsageSummary
 
 def _rec(name: str, cls: Classification, **kw) -> AggregatedRecommendation:
     is_cn = cls in (Classification.CONFIRMED_CN, Classification.LIKELY_CN, Classification.PROBED_CN)
-    values = dict(
-        group_key=name,
-        classification=cls,
-        confidence=0.9,
-        rule_kind=RuleSuggestionKind.DOMAIN_SUFFIX if is_cn else RuleSuggestionKind.NONE,
-        rule_target=name if is_cn else "",
-        auto_direct=cls == Classification.CONFIRMED_CN,
-        hostnames=[name],
-        request_count=10,
-        total_bytes=2048,
-    )
+    values = {
+        "group_key": name,
+        "classification": cls,
+        "confidence": 0.9,
+        "rule_kind": RuleSuggestionKind.DOMAIN_SUFFIX if is_cn else RuleSuggestionKind.NONE,
+        "rule_target": name if is_cn else "",
+        "auto_direct": cls == Classification.CONFIRMED_CN,
+        "hostnames": [name],
+        "request_count": 10,
+        "total_bytes": 2048,
+    }
     return AggregatedRecommendation(**(values | kw))
 
 
 def _report(**kw) -> AuditReport:
-    values = dict(
-        generated_at="2026-01-01 00:00:00", days=14, min_hits=5, probe_enabled=False, cn_db_entries=1,
-        recommendations=[], top_rules=[], zombie_rules=[], benchmarks=[], anomalies=[], decisions={}, markdown="",
-        rule_sample_days=7,
-    )
+    values = {
+        "generated_at": "2026-01-01 00:00:00", "days": 14, "min_hits": 5, "probe_enabled": False, "cn_db_entries": 1,
+        "recommendations": [], "top_rules": [], "zombie_rules": [], "benchmarks": [], "anomalies": [], "decisions": {}, "markdown": "",
+        "rule_sample_days": 7,
+    }
     return AuditReport(**(values | kw))
 
 
 def _data(page: str) -> list[dict]:
-    match = re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.S)
+    match = re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.DOTALL)
     assert match
     return json.loads(match.group(1))
 

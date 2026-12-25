@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from typing import Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
-from surgelens.cn_detector.domain_utils import is_shared_multi_tenant_domain, iter_domain_suffixes
+from surgelens.cn_detector.domain_utils import (
+    is_safe_suffix,
+    is_shared_multi_tenant_domain,
+    iter_domain_suffixes,
+    match_suffix_set,
+)
 from surgelens.cn_detector.models import (
     AggregatedRecommendation,
     Classification,
     ClassificationResult,
     DomainObservation,
     RuleSuggestionKind,
+    UserDecisionAction,
 )
 
 CN_CLASSES: frozenset[Classification] = frozenset(
@@ -69,11 +75,18 @@ def aggregate_recommendations(
     6. No suggested suffix ever covers a `keep_proxy_domains` entry, even one without traffic.
     """
     buckets: dict[str, list[tuple[DomainObservation, ClassificationResult]]] = defaultdict(list)
+    keep_proxy = set(keep_proxy_domains)
+    keep_proxy.update(
+        r.user_decision.domain for _, r in items
+        if r.user_decision and r.user_decision.action == UserDecisionAction.KEEP_PROXY
+    )
 
     for obs, res in items:
         if not include_local and res.classification == Classification.LOCAL_OR_SPECIAL:
             continue
         if not include_decided and res.user_decision is not None:
+            continue
+        if match_suffix_set(res.hostname, keep_proxy):
             continue
 
         if not res.root_domain or is_shared_multi_tenant_domain(res.hostname) is not None:
@@ -82,7 +95,6 @@ def aggregate_recommendations(
             bucket_key = res.root_domain
         buckets[bucket_key].append((obs, res))
 
-    keep_proxy = set(keep_proxy_domains)
     recommendations: list[AggregatedRecommendation] = []
     for bucket_key, entries in buckets.items():
         cn_entries = [e for e in entries if e[1].classification in CN_CLASSES]
@@ -92,7 +104,9 @@ def aggregate_recommendations(
 
         # Decided hosts are hidden from the report, but DOMAIN-SUFFIX,<parent>,DIRECT would still
         # override a keep-proxy mark, so those marks take part in conflict detection.
-        kept = {d for d in keep_proxy if d.endswith("." + bucket_key)}
+        targets = {r.recommended_target for _, r in cn_entries
+                   if r.recommended_rule_kind == RuleSuggestionKind.DOMAIN_SUFFIX}
+        kept = {d for d in keep_proxy if match_suffix_set(d, targets)}
 
         if cn_entries and (all_non_cn or kept):
             recommendations.extend(
@@ -224,9 +238,11 @@ def _emit_cn_subgroups(
     root_suffix_confirmed = (
         not has_conflict
         and not non_cn_hosts
+        and is_safe_suffix(bucket_key)
         and is_shared_multi_tenant_domain(bucket_key) is None
         and any(
-            res.recommended_rule_kind == RuleSuggestionKind.DOMAIN_SUFFIX
+            res.classification == Classification.CONFIRMED_CN
+            and res.recommended_rule_kind == RuleSuggestionKind.DOMAIN_SUFFIX
             and res.recommended_target == bucket_key
             for _obs, res in cn_entries
         )
@@ -297,6 +313,13 @@ def _resolve_entry_safe_rule(
 
     if res.recommended_rule_kind == RuleSuggestionKind.DOMAIN_SUFFIX:
         target = res.recommended_target
+        # A heuristic or a point probe is evidence about a host, not its descendants.
+        if (
+            res.classification != Classification.CONFIRMED_CN
+            or not is_safe_suffix(target)
+            or (target != res.root_domain and not target.endswith("." + res.root_domain))
+        ):
+            return RuleSuggestionKind.DOMAIN, res.hostname
         if non_cn_hosts and any(h == target or h.endswith("." + target) for h in non_cn_hosts):
             return RuleSuggestionKind.DOMAIN, res.hostname
         return RuleSuggestionKind.DOMAIN_SUFFIX, target
@@ -360,19 +383,17 @@ def render_surge_rules(
     include_review_comments: bool = True,
 ) -> str:
     """Render deduplicated, conflict-safe Surge rule lines for manual review."""
-    confirmed_suffixes: set[str] = set()
+    confirmed_suffixes = {
+        rec.rule_target for rec in recommendations
+        if rec.auto_direct and rec.rule_kind == RuleSuggestionKind.DOMAIN_SUFFIX and not rec.has_conflict
+    }
     confirmed_rules: list[str] = []
     review_rules: list[str] = []
-
-    # First pass: collect confirmed DOMAIN-SUFFIX rules so narrower rules can be pruned
-    for rec in recommendations:
-        if rec.auto_direct and rec.rule_kind == RuleSuggestionKind.DOMAIN_SUFFIX and not rec.has_conflict:
-            confirmed_suffixes.add(rec.rule_target)
 
     seen_rules: set[str] = set()
     for rec in recommendations:
         line = rec.to_surge_rule(extended_matching=extended_matching)
-        if not line:
+        if not line or line in seen_rules:
             continue
 
         # Prune redundant narrower rule if a confirmed parent suffix already covers it
@@ -382,15 +403,12 @@ def render_surge_rules(
         ):
             continue
 
-        if line in seen_rules:
-            continue
         seen_rules.add(line)
 
         if rec.auto_direct:
             if rec.has_conflict:
-                confirmed_rules.append(f"{line}  # {rec.conflict_note}")
-            else:
-                confirmed_rules.append(line)
+                confirmed_rules.append(f"# {rec.conflict_note}")
+            confirmed_rules.append(line)
         elif include_review_comments and rec.classification in (
             Classification.PROBED_CN,
             Classification.LIKELY_CN,

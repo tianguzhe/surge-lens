@@ -86,21 +86,11 @@ class TestRulesetBuilder(unittest.TestCase):
             custom_exclude.write_text("drop-me.com\n", encoding="utf-8")
 
             fake_fetcher = {
-                "https://mock/lean.list": "\n".join(
-                    [
-                        "DOMAIN-SUFFIX,bilibili.com",
-                        "DOMAIN-SUFFIX,api.bilibili.com",
-                        "DOMAIN-SUFFIX,apple.com",
-                        "DOMAIN-SUFFIX,drop-me.com",
-                    ]
+                "https://mock/lean.list": (
+                    "DOMAIN-SUFFIX,bilibili.com\nDOMAIN-SUFFIX,api.bilibili.com\n"
+                    "DOMAIN-SUFFIX,apple.com\nDOMAIN-SUFFIX,drop-me.com"
                 ),
-                "https://mock/full.list": "\n".join(
-                    [
-                        "server=/taobao.com/114.114.114.114",
-                        "douyin.com",
-                        "github.com",
-                    ]
-                ),
+                "https://mock/full.list": "server=/taobao.com/114.114.114.114\ndouyin.com\ngithub.com",
             }
 
             out_dir = root / "out"

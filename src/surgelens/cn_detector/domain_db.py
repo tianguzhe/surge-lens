@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import re
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 from surgelens.cn_detector.domain_utils import (
     iter_domain_suffixes,
     normalize_host,
+    parent_suffixes,
     prune_redundant_domains,
+    spans_registrations,
 )
+from surgelens.files import atomic_write_text
 
 DEFAULT_CN_DOMAIN_SOURCES: tuple[str, ...] = (
     # ChinaMax_Domain.list (Blackmatrix7) - broad coverage (~110k domains)
@@ -29,6 +32,12 @@ DEFAULT_CN_DOMAIN_SOURCES: tuple[str, ...] = (
 )
 
 _DNSMASQ_RE = re.compile(r"^server=/([^/]+)/", re.IGNORECASE)
+
+
+def is_domain_set(source: str | Path) -> bool:
+    """Surge DOMAIN-SET uses bare names for exact matches, unlike plain lists."""
+    name = str(source).partition("?")[0].lower()
+    return name.endswith(("_domain.list", "_domainset.list", ".domain-set"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,12 +51,7 @@ class DomainMatch:
 
 
 class DomainDatabase:
-    """Fast, memory-efficient offline domain suffix & exact matcher.
-
-    Uses flat hash sets + label walking (at most ~4-6 hash probes per query),
-    giving sub-microsecond lookups and ~4x lower RAM footprint than nested Python
-    dict tries for 100k+ domain lists.
-    """
+    """Offline exact and suffix lookup using sets and label walking."""
 
     def __init__(
         self,
@@ -58,28 +62,15 @@ class DomainDatabase:
         exclude_exact: Iterable[str] = (),
         source_label: str = "custom",
     ) -> None:
-        self._suffix_domains: set[str] = set()
-        self._exact_domains: set[str] = set()
-        self._exclude_suffixes: set[str] = set()
-        self._exclude_exact: set[str] = set()
-        self.source_label = source_label
+        def cleaned(domains: Iterable[str]) -> set[str]:
+            return {name for d in domains if (name := _clean_db_domain(d))}
 
-        for d in suffix_domains:
-            norm = _clean_db_domain(d)
-            if norm:
-                self._suffix_domains.add(norm)
-        for d in exact_domains:
-            norm = _clean_db_domain(d)
-            if norm:
-                self._exact_domains.add(norm)
-        for d in exclude_suffixes:
-            norm = _clean_db_domain(d)
-            if norm:
-                self._exclude_suffixes.add(norm)
-        for d in exclude_exact:
-            norm = _clean_db_domain(d)
-            if norm:
-                self._exclude_exact.add(norm)
+        self._suffix_domains = {d for d in cleaned(suffix_domains) if not spans_registrations(d)}
+        self._exact_domains = cleaned(exact_domains)
+        self._exclude_suffixes = cleaned(exclude_suffixes)
+        self._exclude_exact = cleaned(exclude_exact)
+        self._excluded_parents = parent_suffixes(self._exclude_suffixes | self._exclude_exact)
+        self.source_label = source_label
 
     @property
     def suffix_count(self) -> int:
@@ -93,29 +84,27 @@ class DomainDatabase:
     def total_entries(self) -> int:
         return len(self._suffix_domains) + len(self._exact_domains)
 
-    def add_line(self, line: str, *, exclude: bool = False) -> bool:
+    def add_line(self, line: str, *, exclude: bool = False, domain_set: bool = False) -> bool:
         """Parse and ingest a single rule line in any supported format."""
-        parsed = parse_domain_rule_line(line)
+        parsed = parse_domain_rule_line(line, domain_set=domain_set)
         if parsed is None:
             return False
         kind, domain = parsed
         if exclude:
-            if kind == "exact":
-                self._exclude_exact.add(domain)
-            else:
-                self._exclude_suffixes.add(domain)
+            target = self._exclude_exact if kind == "exact" else self._exclude_suffixes
+            self._excluded_parents.update(parent_suffixes([domain]))
         else:
-            if kind == "exact":
-                self._exact_domains.add(domain)
-            else:
-                self._suffix_domains.add(domain)
+            if kind == "suffix" and spans_registrations(domain):
+                return False
+            target = self._exact_domains if kind == "exact" else self._suffix_domains
+        target.add(domain)
         return True
 
-    def load_lines(self, lines: Iterable[str], *, exclude: bool = False) -> int:
+    def load_lines(self, lines: Iterable[str], *, exclude: bool = False, domain_set: bool = False) -> int:
         """Load rules from an iterable of lines; returns count of ingested entries."""
         count = 0
         for line in lines:
-            if self.add_line(line, exclude=exclude):
+            if self.add_line(line, exclude=exclude, domain_set=domain_set):
                 count += 1
         return count
 
@@ -125,7 +114,7 @@ class DomainDatabase:
         if not file_path.exists():
             return 0
         with file_path.open("r", encoding="utf-8", errors="ignore") as f:
-            return self.load_lines(f, exclude=exclude)
+            return self.load_lines(f, exclude=exclude, domain_set=is_domain_set(file_path))
 
     @classmethod
     def from_files(
@@ -150,6 +139,10 @@ class DomainDatabase:
             if suffix in self._exclude_suffixes:
                 return True
         return False
+
+    def covers_exclusion(self, suffix: str) -> bool:
+        """A positive hit on a sibling cannot authorize routing an excluded child."""
+        return suffix in self._excluded_parents or self.is_excluded(suffix)
 
     def match(self, hostname: str) -> DomainMatch:
         """Match a normalized hostname against the L1 domain database.
@@ -183,38 +176,41 @@ class DomainDatabase:
 
         return DomainMatch(matched=False)
 
-    def dump_normalized_file(self, output_path: str | Path) -> int:
+    def dump_normalized_file(self, output_path: str | Path, *, min_entries: int = 0) -> int:
         """Write deduplicated, sorted canonical rules to a local file.
 
         Redundant subdomains already covered by a parent suffix are pruned to keep
         the local file compact and fast to load.
         """
-        active_suffixes = {d for d in self._suffix_domains if not self.is_excluded(d)}
+        # The flat export has no negative rules. Never re-enable an excluded child on reload.
+        active_suffixes = {d for d in self._suffix_domains if not self.covers_exclusion(d)}
         active_exacts = {d for d in self._exact_domains if not self.is_excluded(d)}
         pruned_suffixes, pruned_exact, _ = prune_redundant_domains(active_suffixes, active_exacts)
 
         out = Path(output_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
+        count = len(pruned_suffixes) + len(pruned_exact)
+        if count < min_entries:
+            return 0
         lines: list[str] = [
             "# SurgeLens canonical offline CN domain reference database",
             f"# Suffix entries: {len(pruned_suffixes)}, Exact entries: {len(pruned_exact)}",
             *pruned_suffixes,
             *(f"full:{d}" for d in pruned_exact),
         ]
-        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return len(pruned_suffixes) + len(pruned_exact)
+        atomic_write_text(out, "\n".join(lines) + "\n")
+        return count
 
 
 def _clean_db_domain(raw: str) -> str:
     """Validate and normalize a single domain string for storage in the L1 DB."""
     text = raw.strip().lower()
-    if text.startswith("+."):
-        text = text[2:]
-    elif text.startswith("*."):
+    if text.startswith(("+.", "*.")):
         text = text[2:]
     elif text.startswith("."):
         text = text[1:]
 
+    if any(c in text for c in "/:@?#"):
+        return ""
     norm = normalize_host(text)
     if not norm.is_valid or norm.is_ip or norm.is_local_domain:
         return ""
@@ -224,7 +220,7 @@ def _clean_db_domain(raw: str) -> str:
     return norm.normalized
 
 
-def parse_domain_rule_line(line: str) -> tuple[str, str] | None:
+def parse_domain_rule_line(line: str, *, domain_set: bool = False) -> tuple[str, str] | None:
     """Parse one line from common domain/rule list formats.
 
     Returns ("suffix" | "exact", normalized_domain) or None if comment/unsupported.
@@ -233,52 +229,39 @@ def parse_domain_rule_line(line: str) -> tuple[str, str] | None:
     if not text or text.startswith(("#", "//", ";", "!")):
         return None
 
-    # Strip inline comments
     for marker in (" #", "\t#", " //"):
-        if marker in text:
-            text = text.split(marker, 1)[0].strip()
-    if not text:
-        return None
-
-    # 1. dnsmasq-china-list: server=/example.com/114.114.114.114
-    m = _DNSMASQ_RE.match(text)
-    if m:
-        domain = _clean_db_domain(m.group(1))
-        return ("suffix", domain) if domain else None
-
-    # 2. v2ray / geosite format: full:a.example.com / domain:example.com
-    lowered = text.lower()
-    if lowered.startswith("full:"):
-        domain = _clean_db_domain(text[5:].split()[0])
-        return ("exact", domain) if domain else None
-    if lowered.startswith("domain:"):
-        domain = _clean_db_domain(text[7:].split()[0])
-        return ("suffix", domain) if domain else None
-    if lowered.startswith(("regexp:", "keyword:", "include:")):
-        return None
-
-    # 3. Surge / Clash rule lines: DOMAIN-SUFFIX,example.com[,DIRECT] or DOMAIN,a.example.com
-    if "," in text:
-        parts = [p.strip() for p in text.split(",")]
-        rule_type = parts[0].upper()
-        if rule_type == "DOMAIN-SUFFIX" and len(parts) >= 2:
-            domain = _clean_db_domain(parts[1])
-            return ("suffix", domain) if domain else None
-        if rule_type == "DOMAIN" and len(parts) >= 2:
-            domain = _clean_db_domain(parts[1])
-            return ("exact", domain) if domain else None
-        # Ignore IP-CIDR, DOMAIN-KEYWORD, PROCESS-NAME, etc.
-        return None
-
-    # 4. Plain domain or wildcard domain list: .example.com, +.example.com, example.com
-    # Strip YAML list prefix "- " if someone passes Clash payload lines
+        text = text.partition(marker)[0]
+    text = text.strip()
     if text.startswith("- "):
         text = text[2:].strip().strip("'\"")
-    if " " in text or "\t" in text:
-        return None
 
-    domain = _clean_db_domain(text)
-    return ("suffix", domain) if domain else None
+    parsed = _split_domain_rule(text, domain_set)
+    if parsed is None:
+        return None
+    kind, raw = parsed
+    domain = _clean_db_domain(raw)
+    return (kind, domain) if domain else None
+
+
+def _split_domain_rule(text: str, domain_set: bool) -> tuple[str, str] | None:
+    dnsmasq = _DNSMASQ_RE.match(text)
+    if dnsmasq:
+        return "suffix", dnsmasq.group(1)
+
+    if "," in text:
+        prefix, raw, *_ = text.split(",", 2)
+        kind = {"DOMAIN": "exact", "DOMAIN-SUFFIX": "suffix"}.get(prefix.strip().upper())
+        return (kind, raw) if kind else None
+
+    if ":" in text:
+        prefix, _, raw = text.partition(":")
+        kind = {"full": "exact", "domain": "suffix"}.get(prefix.lower())
+        tokens = raw.split()
+        return (kind, tokens[0]) if kind and tokens else None
+
+    # Bare names mean exact matches only in Surge DOMAIN-SET files.
+    exact = domain_set and not text.startswith((".", "+.", "*."))
+    return ("exact" if exact else "suffix"), text
 
 
 def download_and_build_cn_db(
@@ -293,6 +276,7 @@ def download_and_build_cn_db(
     Only invoked when the user explicitly runs `update-db`.
     Returns (total_written_entries, errors).
     """
+    sources = tuple(sources)
     db = DomainDatabase(exclude_suffixes=exclude_suffixes, source_label="downloaded")
     errors: list[str] = []
     for url in sources:
@@ -303,11 +287,17 @@ def download_and_build_cn_db(
         try:
             with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
                 raw_text = resp.read().decode("utf-8", errors="ignore")
-            db.load_lines(raw_text.splitlines())
+            count = db.load_lines(raw_text.splitlines(), domain_set=is_domain_set(url))
+            minimum = 90_000 if url in DEFAULT_CN_DOMAIN_SOURCES else 1
+            if count < minimum:
+                errors.append(f"{url}: parsed {count} entries, expected at least {minimum}")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{url}: {exc}")
 
-    written = 0
-    if db.total_entries > 0:
-        written = db.dump_normalized_file(output_path)
+    if errors:
+        return 0, errors
+    minimum = 90_000 if sources == DEFAULT_CN_DOMAIN_SOURCES else 1
+    written = db.dump_normalized_file(output_path, min_entries=minimum)
+    if not written:
+        errors.append(f"Filtered domain count below {minimum}, previous database preserved")
     return written, errors

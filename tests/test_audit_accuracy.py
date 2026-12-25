@@ -245,9 +245,11 @@ class MigrationTests(unittest.TestCase):
                     return super().executescript(sql)
 
             connect = sqlite3.connect
-            with patch("surgelens.storage.sqlite3.connect", lambda *a, **k: connect(*a, factory=_Crashing, **k)):
-                with self.assertRaises(sqlite3.OperationalError):
-                    SurgeLensDB(path)
+            with (
+                patch("surgelens.storage.sqlite3.connect", lambda *a, **k: connect(*a, factory=_Crashing, **k)),
+                self.assertRaises(sqlite3.OperationalError),
+            ):
+                SurgeLensDB(path)
 
             obs = SurgeLensDB(path).query_final_observations(days=1, end_date=DAY)
             self.assertEqual([o.request_count for o in obs], [7])

@@ -773,9 +773,8 @@ OVERSEAS_PROCESSES: frozenset[str] = frozenset(
         "dropbox",
         "1password",
         "raycast",
-        "arc",  # wait: Arc is a general browser — keep browsers in NEUTRAL below
     }
-) - {"arc"}
+)
 
 # Neutral browsers / CLI / system daemons (contribute 0 CN signal, dilute super-app purity)
 NEUTRAL_PROCESSES: frozenset[str] = frozenset(

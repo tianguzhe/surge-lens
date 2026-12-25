@@ -7,7 +7,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
 
 from surgelens.cli import main as cli_main
 from surgelens.cn_detector.domain_utils import normalize_process_name

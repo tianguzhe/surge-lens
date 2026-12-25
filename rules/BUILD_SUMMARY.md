@@ -5,10 +5,10 @@
 
 ## 产物统计
 
-| 版本 | 上游原始去重 | 剔除灰区/海外/多区云 | 剪枝冗余子域 | 最终规则数 | 推荐 Surge 引用方式 |
+| 版本 | 上游原始去重 | 剔除灰区、海外、多区云及公共后缀 | 剪枝冗余子域 | 最终规则数 | 推荐 Surge 引用方式 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **lean** | 917 | 27 | 6 | **885** | `DOMAIN-SET,https://raw.githubusercontent.com/<USER>/<REPO>/main/rules/CN_Direct_Lean_DomainSet.list,DIRECT` |
-| **full** | 113,389 | 136 | 342 | **112,911** | `DOMAIN-SET,https://raw.githubusercontent.com/<USER>/<REPO>/main/rules/CN_Direct_Full_DomainSet.list,DIRECT` |
+| **lean** | 917 | 28 | 6 | **884** | `DOMAIN-SET,https://raw.githubusercontent.com/<USER>/<REPO>/main/rules/CN_Direct_Lean_DomainSet.list,DIRECT` |
+| **full** | 113,381 | 148 | 334 | **112,899** | `DOMAIN-SET,https://raw.githubusercontent.com/<USER>/<REPO>/main/rules/CN_Direct_Full_DomainSet.list,DIRECT` |
 
 ## 上游来源健康度
 

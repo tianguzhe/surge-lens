@@ -13,17 +13,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Sequence
 
 from surgelens.cn_detector.aggregator import (
     aggregate_recommendations,
     render_markdown_summary,
     render_surge_rules,
 )
-from surgelens.cn_detector.classifier import CNClassifier, ClassifierConfig
+from surgelens.cn_detector.classifier import ClassifierConfig, CNClassifier
 from surgelens.cn_detector.domain_db import (
     DEFAULT_CN_DOMAIN_SOURCES,
     DomainDatabase,
@@ -39,7 +41,9 @@ from surgelens.cn_detector.prober import (
     SurgeCliProber,
 )
 from surgelens.cn_detector.rules_data import GREY_ZONE_SUFFIXES, HARD_OVERSEAS_SUFFIXES
-from surgelens.pipeline import format_ns, generate_report, run_snapshot, run_watch
+from surgelens.files import atomic_write_text
+from surgelens.pipeline import run_snapshot, run_watch
+from surgelens.reporting import format_ns, generate_report
 from surgelens.ruleset_builder import build_all_rulesets
 from surgelens.storage import DEFAULT_DB_PATH, SurgeLensDB
 from surgelens.surge_cli import SurgeClient
@@ -69,10 +73,19 @@ def _add_surge_remote_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_probe_args(parser: argparse.ArgumentParser, budget_flag: str) -> None:
+    parser.add_argument("--probe-cn", action="store_true", help="Explicitly enable L4 active probe (OFF by default)")
+    parser.add_argument("--probe-likely-cn", action="store_true", help="Also probe L2 LIKELY_CN domains")
+    parser.add_argument(budget_flag, type=int, default=30, help="Max uncached L4 probes")
+    parser.add_argument("--probe-backend", choices=("hybrid", "surge-cli", "doh"), default="hybrid")
+    parser.add_argument("--probe-cache", default="data/probe_cache.db", help="L4 SQLite probe cache path")
+    parser.add_argument("--no-probe-cache", action="store_true", help="Disable reading and writing the L4 cache")
+
+
 def _build_prober(args: argparse.Namespace) -> Prober | None:
     if not args.probe_cn:
         return None
-    cache = ProbeCache(args.probe_cache) if args.probe_cache else None
+    cache = ProbeCache(args.probe_cache) if args.probe_cache and not args.no_probe_cache else None
     password = _read_password(bool(args.password_stdin))
     surge_prober = SurgeCliProber(
         cli_path=args.surge_cli,
@@ -113,7 +126,7 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
         if args.period == "last-month":
             first = (first - timedelta(days=1)).replace(day=1)
         print(f"  note: use `report --days {(today - first).days + 1}` or more to include {args.period}")
-    return 0
+    return int(summary.hosts_checked > 0 and summary.rule_match_errors == summary.hosts_checked)
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
@@ -128,13 +141,35 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     )
     print(
         f"[watch stopped] events={summary.events_processed}, FINAL={summary.final_events_matched}, "
+        f"resolved={summary.rules_resolved}, unresolved={summary.unresolved_events}, "
+        f"lookup_errors={summary.lookup_errors}, "
         f"flushes={summary.flushes_completed}, usage_samples={summary.usage_samples}, "
         f"reconnects={summary.reconnects}"
     )
     return 0
 
 
+def _report_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
+    markdown = Path(args.out) if args.out else None
+    html = None
+    if args.html:
+        html = markdown.with_suffix(".html") if markdown else Path("reports/latest.html")
+        if markdown and markdown.suffix.lower() == ".html":
+            html, markdown = markdown, markdown.with_suffix(".md")
+
+    inputs = {Path(args.cn_db).resolve()}
+    for name in (args.db, args.probe_cache):
+        if name:
+            db = Path(name).resolve()
+            inputs.update(Path(f"{db}{suffix}") for suffix in ("", "-wal", "-shm", "-journal"))
+    for output in (markdown, html):
+        if output and output.resolve() in inputs:
+            raise ValueError(f"Report path would overwrite an input file: {output}")
+    return markdown, html
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
+    out_path, html_path = _report_paths(args)
     db = SurgeLensDB(args.db)
     prober = _build_prober(args)
     report = generate_report(
@@ -152,22 +187,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
         device_key=args.device,
     )
 
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(report.markdown, encoding="utf-8")
+    if out_path:
+        atomic_write_text(out_path, report.markdown, default_mode=0o600)
         print(f"Markdown report written to {out_path}")
-        if args.html:
-            html_path = out_path.with_suffix(".html")
-            html_path.write_text(report.html_content, encoding="utf-8")
-            print(f"HTML report written to {html_path}")
     else:
         print(report.markdown)
-        if args.html:
-            html_path = Path("reports/latest.html")
-            html_path.parent.mkdir(parents=True, exist_ok=True)
-            html_path.write_text(report.html_content, encoding="utf-8")
-            print(f"HTML report written to {html_path}", file=sys.stderr)
+    if html_path:
+        atomic_write_text(html_path, report.html_content, default_mode=0o600)
+        print(f"HTML report written to {html_path}", file=sys.stdout if out_path else sys.stderr)
     return 0
 
 
@@ -351,6 +378,8 @@ def _cmd_build_rules(args: argparse.Namespace) -> int:
             f"pruned={res.pruned_redundant}, stripped={res.stripped_pollution}, "
             f"custom_added={res.custom_direct_added})"
         )
+        for rejected in res.rejected_custom:
+            print(f"[WARN] build-rules:{res.tier}: skipped custom_direct {rejected}", file=sys.stderr)
         if res.dropped_parents:
             print(
                 f"[WARN] build-rules:{res.tier}: dropped parent suffix(es) covering custom_exclude entries: "
@@ -360,15 +389,9 @@ def _cmd_build_rules(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="surgelens",
-        description="SurgeLens: Surge Mac routing audit, rule-usage analytics & optimized CN classifier.",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _add_collection_commands(sub: argparse._SubParsersAction) -> None:
     # 1. snapshot
-    p_snap = sub.add_parser("snapshot", help="Zero-daemon snapshot audit (100% offline, zero DNS)")
+    p_snap = sub.add_parser("snapshot", help="Zero-daemon snapshot audit (offline, zero DNS)")
     p_snap.add_argument("--period", choices=("today", "this-month", "last-month"), default="today")
     p_snap.add_argument("--top", type=int, default=300, help="Top-N hosts to offline rule-match")
     p_snap.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path")
@@ -386,6 +409,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_surge_remote_args(p_watch)
     p_watch.set_defaults(func=_cmd_watch)
 
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="surgelens",
+        description="SurgeLens: Surge Mac routing audit, rule-usage analytics & optimized CN classifier.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    _add_collection_commands(sub)
+
     # 3. update-db
     p_db = sub.add_parser("update-db", help="Download and build clean local L1 CN domain DB")
     p_db.add_argument("--out", default="data/cn_domains.txt", help="Destination path for domain DB")
@@ -401,12 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--html", action="store_true", help="Also emit zero-CDN standalone HTML report")
     p_rep.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path")
     p_rep.add_argument("--cn-db", default="data/cn_domains.txt", help="Local offline L1 CN domain DB")
-    p_rep.add_argument("--probe-cn", action="store_true", help="Explicitly enable L4 active probe (OFF by default)")
-    p_rep.add_argument("--probe-likely-cn", action="store_true", help="Also probe L2 LIKELY_CN domains")
-    p_rep.add_argument("--top-probe", type=int, default=30, help="Max uncached L4 probes per report")
-    p_rep.add_argument("--probe-backend", choices=("hybrid", "surge-cli", "doh"), default="hybrid")
-    p_rep.add_argument("--probe-cache", default="data/probe_cache.db", help="L4 SQLite probe cache path")
-    p_rep.add_argument("--no-probe-cache", action="store_true", help="Ignore cached L4 results in probe_cache.db")
+    _add_probe_args(p_rep, "--top-probe")
     p_rep.add_argument("--device", default=None, help="Optional device_key filter for multi-device DB")
     _add_surge_remote_args(p_rep)
     p_rep.set_defaults(func=_cmd_report)
@@ -427,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.set_defaults(func=_cmd_mark)
 
     # 6. classify (direct standalone classifier)
-    p_cls = sub.add_parser("classify", help="Classify ad-hoc domains directly (100% offline by default)")
+    p_cls = sub.add_parser("classify", help="Classify ad-hoc domains directly (offline by default)")
     p_cls.add_argument("domains", nargs="*", help="Hostnames or IPs to classify")
     p_cls.add_argument("--input", help="File with newline-separated domains or JSONL observations")
     p_cls.add_argument("--cn-db", "--db", dest="cn_db", default="data/cn_domains.txt", help="Local L1 CN DB")
@@ -435,12 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cls.add_argument("--min-hits", type=int, default=1)
     p_cls.add_argument("--json", action="store_true")
     p_cls.add_argument("--rules", action="store_true")
-    p_cls.add_argument("--probe-cn", action="store_true")
-    p_cls.add_argument("--probe-likely-cn", action="store_true")
-    p_cls.add_argument("--probe-backend", choices=("hybrid", "surge-cli", "doh"), default="hybrid")
-    p_cls.add_argument("--max-probes", type=int, default=30)
-    p_cls.add_argument("--probe-cache", default="data/probe_cache.db")
-    p_cls.add_argument("--no-probe-cache", action="store_true", help="Ignore cached L4 results in probe_cache.db")
+    _add_probe_args(p_cls, "--max-probes")
     _add_surge_remote_args(p_cls)
     p_cls.set_defaults(func=_cmd_classify)
 
@@ -463,7 +486,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

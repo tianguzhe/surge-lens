@@ -11,6 +11,9 @@ on:
       - "rules/custom_direct.txt"
       - "rules/custom_exclude.txt"
       - "src/surgelens/ruleset_builder.py"
+      - "src/surgelens/cn_detector/domain_db.py"
+      - "src/surgelens/cn_detector/domain_utils.py"
+      - "src/surgelens/cn_detector/public_suffix_list.dat"
       - "src/surgelens/cn_detector/rules_data.py"
   workflow_dispatch:
 
@@ -36,11 +39,11 @@ jobs:
       - name: Set up Python & sync project
         run: uv sync --frozen
 
-      - name: Run unit tests
-        run: uv run python -m unittest discover -s tests -v
-
       - name: Fetch, deduplicate, de-pollute & build Surge rulesets
-        run: uv run surgelens build-rules
+        run: uv run --frozen surgelens build-rules
+
+      - name: Validate generated files and run offline tests before publication
+        run: uv run --frozen python -m unittest discover -s tests -v
 
       - name: Commit updated rulesets if changed
         run: |

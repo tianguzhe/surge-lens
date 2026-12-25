@@ -7,14 +7,24 @@ from surgelens.storage import FinalHitRow, SurgeLensDB
 
 
 def _compile(**kw):
-    values = dict(
-        tier="t", upstream_suffixes=set(), upstream_exacts=set(), custom_direct_suffixes=set(),
-        custom_direct_exacts=set(), custom_exclude_suffixes=set(), custom_exclude_exacts=set(),
-    )
+    values = {
+        "tier": "t", "upstream_suffixes": set(), "upstream_exacts": set(), "custom_direct_suffixes": set(),
+        "custom_direct_exacts": set(), "custom_exclude_suffixes": set(), "custom_exclude_exacts": set(),
+    }
     return compile_tier_rules(**(values | kw))
 
 
 class ExcludeSubdomainTests(unittest.TestCase):
+    def test_domestic_public_suffix_still_respects_an_excluded_host(self) -> None:
+        result = _compile(
+            upstream_suffixes={"gov.cn", "www.beijing.gov.cn", "com.cn"},
+            custom_direct_suffixes={"gov.cn"},
+            custom_exclude_exacts={"keep.example.gov.cn"},
+        )
+        self.assertEqual(result.suffixes, ["com.cn", "www.beijing.gov.cn"])
+        self.assertEqual(result.dropped_parents, ["gov.cn"])
+        self.assertEqual(result.custom_direct_added, 0)
+
     def test_excluded_subdomain_drops_covering_parent_but_keeps_listed_siblings(self) -> None:
         for kind in ("custom_exclude_suffixes", "custom_exclude_exacts"):
             with self.subTest(kind):

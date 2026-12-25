@@ -14,6 +14,10 @@ from surgelens.cn_detector.domain_utils import (
 
 
 class TestDomainUtils(unittest.TestCase):
+    def test_query_url_cannot_replace_the_observed_host(self) -> None:
+        for text in ("api.example.net/next?url=https://other.cn", "https://api.example.net/path"):
+            self.assertEqual(normalize_host(text).normalized, "api.example.net")
+
     def test_normalize_standard_domains(self) -> None:
         h = normalize_host("  API.Bilibili.COM.:443  ")
         # Trailing dot before :443 -> strip port first, then trailing dot

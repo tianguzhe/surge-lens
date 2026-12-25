@@ -1,4 +1,6 @@
-# 个人自定义中国大陆直连域名（优先级最高，修改推送后 GitHub Actions 会自动重建合并规则集）
+# 个人自定义中国大陆直连域名（修改推送后 GitHub Actions 会自动重建合并规则集）
+# custom_exclude.txt 优先。允许 com.cn、gov.cn、edu.cn、net.cn、org.cn、ac.cn。
+# 其他公共后缀及共享云根域会被拦截并显示警告。已由上级规则覆盖的条目不会重复计入新增数。
 # 支持格式：
 #   moonvy.com                  -> 域名后缀匹配（DOMAIN-SUFFIX / .moonvy.com）
 #   DOMAIN-SUFFIX,example.com   -> 域名后缀匹配

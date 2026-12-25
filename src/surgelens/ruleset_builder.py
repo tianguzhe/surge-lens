@@ -11,14 +11,15 @@ from __future__ import annotations
 import json
 import time
 import urllib.request
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping
 
-from surgelens.cn_detector.domain_db import parse_domain_rule_line
+from surgelens.cn_detector.domain_db import is_domain_set, parse_domain_rule_line
 from surgelens.cn_detector.domain_utils import (
-    iter_domain_suffixes,
+    is_safe_suffix,
     match_suffix_set,
+    parent_suffixes,
     prune_redundant_domains,
 )
 from surgelens.cn_detector.rules_data import (
@@ -27,17 +28,28 @@ from surgelens.cn_detector.rules_data import (
     HARD_OVERSEAS_SUFFIXES,
     MULTI_REGION_CN_CLOUD_SUFFIXES,
 )
+from surgelens.files import atomic_write_text
 
 # Built-in pollution shield applied to upstream lists (user custom_direct overrides this)
 BUILTIN_UPSTREAM_EXCLUDES: frozenset[str] = (
     HARD_OVERSEAS_SUFFIXES | GREY_ZONE_SUFFIXES | MULTI_REGION_CN_CLOUD_SUFFIXES
 )
 
+# An explicit routing policy for published lists only. Audit suggestions and L1
+# must still respect the registrable-domain boundary for these namespaces.
+CN_DIRECT_PUBLIC_SUFFIXES = frozenset({"com.cn", "gov.cn", "edu.cn", "net.cn", "org.cn", "ac.cn"})
+
+
+def allowed_ruleset_suffix(domain: str) -> bool:
+    return domain in CN_DIRECT_PUBLIC_SUFFIXES or is_safe_suffix(domain)
+
 
 @dataclass(frozen=True, slots=True)
 class UpstreamSource:
     name: str
     url: str
+    domain_set: bool = False
+    min_entries: int = 1
 
 
 @dataclass(slots=True)
@@ -62,6 +74,7 @@ class TierBuildResult:
     exacts: list[str] = field(default_factory=list)
     sources: list[SourceFetchStat] = field(default_factory=list)
     dropped_parents: list[str] = field(default_factory=list)
+    rejected_custom: list[str] = field(default_factory=list)
 
     @property
     def final_total(self) -> int:
@@ -71,19 +84,25 @@ class TierBuildResult:
 def load_sources_config(path: str | Path) -> tuple[list[UpstreamSource], list[UpstreamSource]]:
     """Load `lean` and `full_extra` upstream sources from `rules/sources.json`."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    lean = [UpstreamSource(name=str(x["name"]), url=str(x["url"])) for x in data.get("lean", [])]
-    full_extra = [
-        UpstreamSource(name=str(x["name"]), url=str(x["url"])) for x in data.get("full_extra", [])
-    ]
-    return lean, full_extra
+    def group(name: str) -> list[UpstreamSource]:
+        sources = []
+        for x in data.get(name, []):
+            url = str(x["url"])
+            fmt = x.get("format", "domain-set" if is_domain_set(url) else "auto")
+            if fmt not in ("auto", "domain-set"):
+                raise ValueError(f"Unsupported format {fmt!r} for {url}")
+            sources.append(UpstreamSource(x["name"], url, fmt == "domain-set", max(1, int(x.get("min_entries", 1)))))
+        return sources
+
+    return group("lean"), group("full_extra")
 
 
-def load_rule_entries_from_lines(lines: Iterable[str]) -> tuple[set[str], set[str]]:
+def load_rule_entries_from_lines(lines: Iterable[str], *, domain_set: bool = False) -> tuple[set[str], set[str]]:
     """Parse lines into `(suffix_domains, exact_domains)`."""
     suffixes: set[str] = set()
     exacts: set[str] = set()
     for line in lines:
-        parsed = parse_domain_rule_line(line)
+        parsed = parse_domain_rule_line(line, domain_set=domain_set)
         if parsed is None:
             continue
         kind, domain = parsed
@@ -101,7 +120,7 @@ def load_rule_entries_from_file(path: str | Path | None) -> tuple[set[str], set[
     if not file_path.exists():
         return set(), set()
     with file_path.open("r", encoding="utf-8", errors="ignore") as f:
-        return load_rule_entries_from_lines(f)
+        return load_rule_entries_from_lines(f, domain_set=is_domain_set(file_path))
 
 
 def fetch_url_text(
@@ -144,9 +163,7 @@ def _filter_upstream_domains(
     kept: set[str] = set()
     stripped = 0
     for dom in domains:
-        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
-            stripped += 1
-        elif (
+        if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts) or (
             match_suffix_set(dom, CN_EXPLICIT_ALLOWLIST) is None
             and _is_blocked_by_set(dom, builtin_excludes, set())
         ):
@@ -188,30 +205,34 @@ def compile_tier_rules(
     # DOMAIN-SET / RULE-SET files cannot express "foo.com except keep.foo.com". Shipping foo.com would
     # silently send the excluded host DIRECT, so every parent suffix covering an exclusion is dropped.
     # Its other subdomains stay direct only if they are listed on their own.
-    covering_parents = {
-        parent
-        for dom in custom_exclude_suffixes | custom_exclude_exacts
-        for parent in iter_domain_suffixes(dom, include_tld=False)
-        if parent != dom
-    }
+    covering_parents = parent_suffixes(custom_exclude_suffixes | custom_exclude_exacts)
     dropped_parents = sorted((clean_suffixes | custom_direct_suffixes) & covering_parents)
     clean_suffixes -= covering_parents
 
-    custom_added = 0
-    for src_set, dst_set in (
-        (custom_direct_suffixes - covering_parents, clean_suffixes),
-        (custom_direct_exacts, clean_exacts),
+    unsafe = {s for s in clean_suffixes if not allowed_ruleset_suffix(s)}
+    clean_suffixes -= unsafe
+    stripped_suf += len(unsafe)
+    rejected = []
+    added_suffixes, added_exacts = set(), set()
+    for src_set, dst_set, additions, kind in (
+        (custom_direct_suffixes - covering_parents, clean_suffixes, added_suffixes, "DOMAIN-SUFFIX"),
+        (custom_direct_exacts, clean_exacts, added_exacts, "DOMAIN"),
     ):
         for dom in src_set:
             if _is_blocked_by_set(dom, custom_exclude_suffixes, custom_exclude_exacts):
+                rejected.append(f"{kind},{dom} (custom_exclude)")
+                continue
+            if kind == "DOMAIN-SUFFIX" and not allowed_ruleset_suffix(dom):
+                rejected.append(f"{kind},{dom} (public or shared suffix)")
                 continue
             if dom not in dst_set:
-                custom_added += 1
+                additions.add(dom)
             dst_set.add(dom)
 
     final_suffixes, final_exacts, pruned_redundant = prune_redundant_domains(
         clean_suffixes, clean_exacts
     )
+    custom_added = len(added_suffixes.intersection(final_suffixes)) + len(added_exacts.intersection(final_exacts))
 
     return TierBuildResult(
         tier=tier,
@@ -225,6 +246,7 @@ def compile_tier_rules(
         exacts=final_exacts,
         sources=source_stats or [],
         dropped_parents=dropped_parents,
+        rejected_custom=sorted(rejected),
     )
 
 
@@ -243,8 +265,7 @@ def render_surge_domain_set(result: TierBuildResult) -> str:
     ]
     for dom in result.suffixes:
         lines.append(f".{dom}")
-    for dom in result.exacts:
-        lines.append(dom)
+    lines.extend(result.exacts)
     return "\n".join(lines) + "\n"
 
 
@@ -278,7 +299,7 @@ def render_build_summary_markdown(
         "",
         "## 产物统计",
         "",
-        "| 版本 | 上游原始去重 | 剔除灰区/海外/多区云 | 剪枝冗余子域 | 最终规则数 | 推荐 Surge 引用方式 |",
+        "| 版本 | 上游原始去重 | 剔除灰区、海外、多区云及公共后缀 | 剪枝冗余子域 | 最终规则数 | 推荐 Surge 引用方式 |",
         "| :--- | ---: | ---: | ---: | ---: | :--- |",
     ]
     for res in results:
@@ -288,6 +309,11 @@ def render_build_summary_markdown(
             f"| {res.pruned_redundant:,} | **{res.final_total:,}** "
             f"| `DOMAIN-SET,https://raw.githubusercontent.com/<USER>/<REPO>/main/rules/CN_Direct_{tier_cap}_DomainSet.list,DIRECT` |"
         )
+
+    rejected = sorted({line for res in results for line in res.rejected_custom})
+    if rejected:
+        lines.extend(["", "## 未生效的自定义直连规则", ""])
+        lines.extend(f"- `{line}`" for line in rejected)
 
     dropped = sorted({dom for res in results for dom in res.dropped_parents})
     if dropped:
@@ -322,8 +348,7 @@ def build_all_rulesets(
 ) -> list[TierBuildResult]:
     """Fetch all configured upstream sources, compile lean & full tiers, and write deterministic lists.
 
-    Fail-safe: aborts without overwriting output files if >50% of a tier's upstreams fail
-    or if the compiled count falls below safety floors (`min_lean_entries` / `min_full_entries`).
+    Abort before publishing on an incomplete source or a tier below its safety floor.
     """
     lean_sources, full_extra_sources = load_sources_config(sources_path)
     cd_suf, cd_ex = load_rule_entries_from_file(custom_direct_path)
@@ -338,18 +363,17 @@ def build_all_rulesets(
         for src in sources:
             try:
                 text = fetcher[src.url] if fetcher is not None else fetch_url_text(src.url)
-                s_suf, s_ex = load_rule_entries_from_lines(text.splitlines())
+                s_suf, s_ex = load_rule_entries_from_lines(text.splitlines(), domain_set=src.domain_set)
+                if len(s_suf) + len(s_ex) < src.min_entries:
+                    raise ValueError(f"parsed {len(s_suf) + len(s_ex)} entries, minimum {src.min_entries}")
                 suf |= s_suf
                 ex |= s_ex
                 stats.append(SourceFetchStat(src.name, src.url, ok=True, raw_entries=len(s_suf) + len(s_ex)))
-            except Exception as exc:  # noqa: BLE001
-                stats.append(SourceFetchStat(src.name, src.url, ok=False, error=str(exc)))
+            except Exception as exc:
+                raise RuntimeError(f"Invalid or unavailable source {src.name}: {exc}") from exc
         return suf, ex, stats
 
     lean_suf, lean_ex, lean_stats = _fetch_group(lean_sources)
-    lean_ok = sum(1 for s in lean_stats if s.ok)
-    if lean_sources and lean_ok * 2 < len(lean_sources):
-        raise RuntimeError(f"Too many lean upstream sources failed ({lean_ok}/{len(lean_sources)} OK); aborting write.")
 
     lean_result = compile_tier_rules(
         tier="lean",
@@ -368,9 +392,6 @@ def build_all_rulesets(
 
     extra_suf, extra_ex, extra_stats = _fetch_group(full_extra_sources)
     all_full_stats = lean_stats + extra_stats
-    full_ok = sum(1 for s in all_full_stats if s.ok)
-    if all_full_stats and full_ok * 2 < len(all_full_stats):
-        raise RuntimeError(f"Too many full upstream sources failed ({full_ok}/{len(all_full_stats)} OK); aborting write.")
 
     full_result = compile_tier_rules(
         tier="full",
@@ -391,17 +412,13 @@ def build_all_rulesets(
     out.mkdir(parents=True, exist_ok=True)
     for res in (lean_result, full_result):
         cap = res.tier.capitalize()
-        (out / f"CN_Direct_{cap}_DomainSet.list").write_text(
-            render_surge_domain_set(res), encoding="utf-8"
-        )
-        (out / f"CN_Direct_{cap}_RuleSet.list").write_text(
-            render_surge_rule_set(res), encoding="utf-8"
-        )
+        atomic_write_text(out / f"CN_Direct_{cap}_DomainSet.list", render_surge_domain_set(res))
+        atomic_write_text(out / f"CN_Direct_{cap}_RuleSet.list", render_surge_rule_set(res))
 
     summary_md = render_build_summary_markdown(
         [lean_result, full_result],
         custom_direct_count=len(cd_suf) + len(cd_ex),
         custom_exclude_count=len(ce_suf) + len(ce_ex),
     )
-    (out / "BUILD_SUMMARY.md").write_text(summary_md, encoding="utf-8")
+    atomic_write_text(out / "BUILD_SUMMARY.md", summary_md)
     return [lean_result, full_result]
