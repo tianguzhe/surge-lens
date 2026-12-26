@@ -6,7 +6,7 @@ SurgeLens 是 [Surge Mac](https://nssurge.com/) 的 Rust 命令行审计工具�
 
 [快速开始](#快速开始) · [核验域名](#核验域名) · [处理结果](#处理结果) · [评分与数据](#评分与数据) · [旧版迁移](#旧版迁移) · [开发与打包](#开发与打包)
 
-![SurgeLens 彩色终端示例。四个域名中，只有 video.example.com 获得直连建议。](docs/terminal.png)
+![SurgeLens 彩色终端示例。四个域名中，只有 video.example.com 获得直连建议。](https://cdn.jsdelivr.net/gh/tianguzhe/surge-lens@cb83acb7780159b80c50f91db6eae5ff072942ba/docs/terminal.png)
 
 图中是模拟请求和已缓存的解析结果。两家 DNS 都把 `video.example.com` 解析到中国大陆，但 `api.example.com` 分别指向大陆和美国。建议只覆盖视频域名，保留 API 原有的分流策略。
 
