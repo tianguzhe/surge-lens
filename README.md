@@ -1,108 +1,127 @@
 # SurgeLens
 
-**哪些请求命中了 Surge 的 `FINAL` 规则，走了代理，却值得尝试直连？**
+**哪些走了代理的 `FINAL` 请求值得尝试直连？**
 
-SurgeLens 是一个面向 [Surge Mac](https://nssurge.com/) 的 Rust 命令行工具。它读取实际请求，按完整域名汇总流量，结合 DNS、GeoIP 和 ASN 给出可复核的建议。它只读 Surge，是否添加规则由你决定。
+SurgeLens 是 [Surge Mac](https://nssurge.com/) 的 Rust 命令行审计工具。它按完整域名统计近期流量，对照国内外 DNS 结果，生成供你核对的规则。**无需常驻，不会修改 Surge 配置。**
 
-| 完整域名 | 请求 | 流量 | 国内 DNS / 海外 DNS | 评分 | 判断 |
-| --- | ---: | ---: | --- | ---: | --- |
-| `video.example.com` | 18 | 86.2 MB | CN / CN | 95 | 🟢 建议直连 |
-| `static.example.org` | 7 | 12.4 MB | CN / US | — | 🟡 待复核 |
-| `api.example.net` | 3 | 640.0 KB | US / US | 0 | 🔵 保持代理 |
+[快速开始](#快速开始) · [核验域名](#核验域名) · [处理结果](#处理结果) · [评分与数据](#评分与数据) · [旧版迁移](#旧版迁移) · [开发与打包](#开发与打包)
 
-这是简化的示例报告。只有第一行达到阈值，SurgeLens 会建议一条精确匹配规则，保留同一网站其他子域的原有策略。
+![SurgeLens 彩色终端示例。四个域名中，只有 video.example.com 获得直连建议。](docs/terminal.png)
 
-```ini
-DOMAIN,video.example.com,DIRECT
-```
+图中是模拟请求和已缓存的解析结果。两家 DNS 都把 `video.example.com` 解析到中国大陆，但 `api.example.com` 分别指向大陆和美国。建议只覆盖视频域名，保留 API 原有的分流策略。
 
-> [!IMPORTANT]
-> **旧版用户请注意**
->
-> 当前版本提供 `audit` 和 `mark` 两个命令。原 Lean / Full 订阅已停止维护，`main/rules/` 下的旧链接不再可用。如果你的 Surge 配置还引用了这些链接，请先替换订阅。[旧版规则快照](https://github.com/tianguzhe/surge-lens/tree/fcd78caf722e228220f107b6491f868cc2deae0f/rules)仅供迁移时核对。
+## 快速开始
 
-## 安装与第一次审计
-
-启动 **Surge Mac 6.13.1 或更高版本**。从源码安装需要 [Rust 1.88+](https://rustup.rs/) 和 Xcode Command Line Tools。
+启动 **Surge Mac 6.13.1 或更高版本**。安装好 [Rust 1.88+](https://rustup.rs/) 和 Xcode Command Line Tools 后，在终端运行以下命令。
 
 ```bash
 cargo install --locked --git https://github.com/tianguzhe/surge-lens.git surgelens
 surgelens audit --offline
 ```
 
-如果手上已有 macOS 压缩包，解压后在该目录运行 `./surgelens audit --offline` 即可，无需安装 Rust。程序使用 Surge 自带的 `surge-cli`、macOS 的 SQLite 和 `/usr/bin/curl`。
+已有编译好的程序时，直接运行 `./surgelens audit --offline`，无需安装 Rust。程序依赖 Surge 自带的 `surge-cli` 和 macOS 自带的 SQLite、`curl`。
 
-### 选择检查范围
+如果没有结果，先访问常用网站或打开 App，再运行一次。程序会对 Surge 的活跃请求和最近请求去重，只统计缓冲区内实际走代理的 `FINAL` 请求。活跃连接的字节数会继续增长。
 
-| 命令 | 读取本地记录 | 下载或更新 IP 库 | 向外部 DNS 发送候选域名 |
-| --- | :---: | :---: | :---: |
-| `surgelens audit --offline` | ✓ | — | — |
-| `surgelens audit` | ✓ | 按需 | — |
-| `surgelens audit --probe` | ✓ | 按需 | 默认最多 10 个域名 |
+## 核验域名
 
-首次运行 `audit` 或 `audit --probe` 时会按需下载约 **94 MiB** 的 IP 数据。`--offline` 不下载文件，缺失信息由 Surge 本地 GeoIP 补充。
+| 你想做什么 | 命令 | 联网范围 |
+| --- | --- | --- |
+| 先看本机已有记录 | `surgelens audit --offline` | 完全离线 |
+| 补充本地 IP 归属信息 | `surgelens audit` | 按需下载或更新 IP 库 |
+| 对照国内和海外 DNS | `surgelens audit --probe` | 维护 IP 库，并查询候选域名 |
 
 > [!NOTE]
-> 看到「未查询」通常意味着本机没有可用的解析缓存。只有显式使用 `--probe` 才会把候选主机名发送给阿里 DNS（失败时尝试 DNSPod）和 Google Public DNS。两边都能看到查询的域名。
+> 只有 `--probe` 会把候选主机名发送给外部解析器。阿里 DNS（失败时尝试 DNSPod）和 Google Public DNS 都能看到这些域名。
+
+「未查询」通常表示缺少解析缓存。想先核验少量域名，可以把本次新增查询限制为 3 个。
 
 ```bash
-# 只对排名靠前的 3 个候选域名发起新查询
 surgelens audit --probe --top 3
+```
 
-# 导出完整 Markdown 报告，含两家解析器各自的 IP 和 CNAME
-surgelens audit --probe --top 3 > audit.md
+`--top` 默认为 10。优先核验请求次数多的域名，次数相同时按流量排序。已有的双源缓存不占名额。`--top 0` 只关闭主动解析，仍允许更新 IP 库。
 
-# 关闭终端颜色
+首次联网审计会按需下载约 **94 MiB** 的 IP 数据，下载请求不携带访问域名或待查 IP。想完全离线，请用 `--offline`。
+
+## 处理结果
+
+| 判断 | 下一步 |
+| --- | --- |
+| 建议直连 | 确认服务允许本地出口，将建议的 `DOMAIN` 规则加到 `FINAL` 前，再验证连接 |
+| 待复核 | 检查两家 DNS 的 IP、CNAME 和归属差异，暂时保留当前策略 |
+| 保持代理 | 沿用当前配置。若已确认需要代理，可用 `mark` 跳过后续检查 |
+| 未查询 / 查询失败 | 查看原因。缺少缓存时可选择主动核验，查询失败时稍后重试 |
+
+### 记住已处理的域名
+
+```bash
+surgelens mark api.example.com keep-proxy --note "需要固定出口"
+surgelens mark --list
+surgelens mark api.example.com --remove
+```
+
+`keep-proxy`、`added-direct`、`ignore` 分别表示保留代理、已添加直连和忽略。标记会让后续审计跳过该域名及其子域。只想跳过 API 时，请标记 `api.example.com`。
+
+### 导出报告
+
+终端会根据窗口宽度隐藏次要列。重定向到文件可保留全部字段和已有的双源 DNS 明细。报告含访问域名，分享前请检查。
+
+```bash
+surgelens audit --offline > audit.md
 NO_COLOR=1 surgelens audit --offline
 ```
 
-`--top` 限制新查询的域名数，已有缓存的结果仍会显示。`--top 0` 关闭主动解析，仍允许更新 IP 库。终端表格会根据窗口宽度隐藏次要列。报告包含访问域名，分享前请检查。
+## 评分与数据
 
-## 怎样判断是否值得直连
+**只有两家 DNS 核验完整且达到 85 分（满分 100），才会给出直连建议。** 两边的 IP 可以不同。如果结果同时包含大陆和境外节点，或存在全球 CDN、受保护的 CNAME、归属缺失及本地数据冲突等情况，程序会提示复核。
 
-1. **筛选真实请求。** 读取 Surge 的活跃与最近请求，保留命中 `FINAL` 且走代理的记录。跨列表去重后按完整域名聚合，按请求次数降序核验，同次数时优先检查流量大的域名。缓冲区容量有限，活跃连接的字节数仍会增长，结果仅代表本次采样。
-2. **核对两家 DNS。** 并行查询国内和海外解析器，每家分别查询 A 和 AAAA。允许其中一个地址族没有记录，但两次查询都要成功。程序检查 CNAME 链和所有公网 IP。两个解析器返回不同 IP 很常见，服务商所在地也不能保证查询的实际出口。
-3. **核实地区与网络。** 用 IPLocate 国家库判断 IP 所在地区，用 ASN 库识别所属网络。大陆候选还需由 Surge 本地 GeoIP 复核。已有的 Surge 公网缓存也参与判断。
+<details>
+<summary>为什么示例中的视频域名得到 95 分？</summary>
 
-当结果同时包含大陆和境外节点、命中全球 CDN 或受保护的 CNAME、查询不完整，或本地数据相互冲突时，SurgeLens 会暂缓推荐直连。
-
-| 评分依据 | 分值 |
+| 证据 | 分值 |
 | --- | ---: |
-| 所有公网 IP 均有地区信息且均为 CN | 60 |
+| 所有公网 IP 都有地区信息且均为 CN | 60 |
 | 两家 DNS 均返回大陆节点 | +10 |
 | 所有 ASN 均在内置大陆网络名单中 | +15 |
-| 双源查询中出现已知国内 CDN 的 CNAME | +10 |
-| 两次独立的双源核验都指向大陆，间隔 1 小时至 7 天 | +15 |
+| 双源查询命中已知国内 CDN 的 CNAME | +10 |
+| 两次独立核验均指向大陆，间隔 1 小时至 7 天 | +15 |
 
-**满分 100，只有双源核验完整且达到 85 分，才会建议直连。** 一小时内复用缓存，重复读取不加分。分数用于排列候选优先级，无法证明网站归属或直连速度。请核对业务需求和实际可用性，再手动添加规则。
+视频域名满足前四项，合计 95 分。一小时内复用缓存，重复查看不加分。单源结果只供参考。
 
-## 让已处理的域名不再出现
+两家解析器并行查询 A 和 AAAA 记录，允许其中一个地址族没有记录。解析器所在地不能保证实际解析出口。程序用国家库判断 IP 位置，用 ASN 库识别所属网络，大陆候选还需 Surge 本地 GeoIP 复核。分数反映这批节点的证据强度，不能预测直连速度。
 
-```bash
-surgelens mark api.example.net keep-proxy --note "需要固定出口"
-surgelens mark --list
-surgelens mark api.example.net --remove
-```
+</details>
 
-`keep-proxy` 表示保留代理，`added-direct` 表示已添加直连，`ignore` 表示忽略。三种标记都会跳过该域名和子域。只想跳过一个服务时，请标记完整主机名。
+<details>
+<summary>标记、缓存和 IP 数据库保存在哪里？</summary>
 
-受保护的跨境或海外服务、解析器本身、局域网名称和 IP 字面量也会跳过外部查询。Surge 的本地覆盖规则、内网地址和 Fake IP 同样阻止外发。
-
-## 数据与隐私
-
-| 本地数据 | 默认位置 | 自定义路径 |
+| 数据 | 默认路径 | 自定义选项 |
 | --- | --- | --- |
 | 人工标记 | `~/Library/Application Support/SurgeLens/marks.db` | `--db` |
 | DNS 探测缓存 | `~/Library/Caches/SurgeLens/probe_cache.db` | `--probe-cache` |
-| 国家库、ASN 库 | `~/Library/Caches/SurgeLens/*.mmdb` | `--mmdb-dir` |
+| 国家库和 ASN 库 | `~/Library/Caches/SurgeLens/*.mmdb` | `--mmdb-dir` |
 
-标记和缓存按 macOS 用户保存，切换目录仍然生效。旧版用户如需沿用原有标记，请在 `audit` 和 `mark` 时使用 `--db /旧目录/data/surgelens.db`。过期缓存不再用于评分，记录可能仍保存在磁盘上。
+同一 macOS 用户在不同目录下共用这些文件。过期记录可能仍保存在磁盘上。
 
-`ip-to-country.mmdb` 和 `ip-to-asn.mmdb` 从 [IPLocate 官方仓库](https://github.com/iplocate/ip-address-databases) 下载，独立于程序分发。每份库满 7 天后在下次审计时检查更新，未变化时跳过下载。新文件经过 SHA-256、数据库类型及字段校验后原子替换，失败时保留旧库。查询在本机完成，下载请求不包含待查 IP 或访问域名。
+已标记域名、受保护服务、解析器本身、局域网名称和 IP 字面量都不会被发送给外部 DNS。Surge 的本地覆盖规则、内网地址和 Fake IP 也会阻止外部查询。
 
-IP 数据由 [IPLocate.io](https://www.iplocate.io) 提供，原始数据库使用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。
+[IPLocate 官方数据库](https://github.com/iplocate/ip-address-databases)独立于程序分发。`ip-to-country.mmdb` 和 `ip-to-asn.mmdb` 分别在满 7 天后的下一次联网审计时检查更新。内容未变就跳过下载，新文件通过 SHA-256、类型和字段校验后再原子替换。更新失败会保留旧文件，缺失信息由 Surge 补充。
+
+</details>
+
+IP 数据来自 [IPLocate.io](https://www.iplocate.io)，原始数据库使用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。
+
+## 旧版迁移
+
+Rust 版保留 `audit` 和 `mark` 两个命令。旧版 Lean / Full 订阅已停止维护，`main/rules/` 链接已失效，请替换配置中的相关订阅。[旧版规则快照](https://github.com/tianguzhe/surge-lens/tree/fcd78caf722e228220f107b6491f868cc2deae0f/rules)可用于核对历史内容。
+
+如果旧标记保存在工作目录的 `data/surgelens.db`，请在 `audit` 和 `mark` 时使用 `--db /旧目录/data/surgelens.db`，尤其是在首次启用 `--probe` 前。
 
 ## 开发与打包
+
+<details>
+<summary>从源码构建、测试和打包</summary>
 
 ```bash
 git clone https://github.com/tianguzhe/surge-lens.git
@@ -110,12 +129,16 @@ cd surge-lens
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-
-# 可选，使用已下载的两份 MMDB 验证更新与失败回退
-SURGELENS_TEST_MMDB="$HOME/Library/Caches/SurgeLens" cargo test --locked --release -- --include-ignored
-
 bash build-macos.sh
 ./dist/surgelens audit --offline
 ```
 
-打包脚本默认构建本机架构，也可传入 `arm64` 或 `x86_64`。跨架构编译需先安装相应的 Rust Apple Darwin target。`dist/` 中会生成可执行文件、压缩包和 SHA-256 校验文件。程序使用本地临时签名，未进行 Developer ID 签名或 Apple 公证。静态名单位于 [src/lists](src/lists)，修改后需重新编译。
+如已下载两份 MMDB，运行完整测试时可额外验证更新和失败回退。
+
+```bash
+SURGELENS_TEST_MMDB="$HOME/Library/Caches/SurgeLens" cargo test --locked --release -- --include-ignored
+```
+
+打包脚本默认构建本机架构，也支持 `arm64` 和 `x86_64`。交叉编译需先安装对应的 Apple Darwin target。`dist/` 中会生成可执行文件、压缩包和 SHA-256 校验文件。程序使用本地临时签名，未做 Developer ID 签名或 Apple 公证。[静态名单](src/lists)修改后需重新编译。
+
+</details>
